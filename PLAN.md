@@ -1,0 +1,171 @@
+# Garmin Runs & Sleep — Build Plan for Coding Agents
+
+**Owner:** Alex · **Host:** `.227` (Debian VM, Docker) · **Status:** v3, 2026-11-10 — Phase 0 done
+
+## Goal
+
+Pull my own Garmin data with the official **Garmin Connect Personal API**, keep a permanent local copy, and answer two questions every day:
+
+1. **Sleep:** How did I sleep, and how does it compare with my normal?
+2. **Runs:** How did the run go, and is my fitness trending up or down?
+
+Everything runs on my own hardware. There's no cloud dependency besides Garmin itself.
+
+## Non-goals (for now)
+
+- No phone app and no custom web UI. Grafana is the UI.
+- No writing back to Garmin (the Personal API is pull-only).
+- No unofficial login libraries (`garminconnect`, `garth`, password + MFA flows).
+- No training plan or coaching engine. That's a later phase, maybe.
+
+## Architecture
+
+```
+Garmin Personal API ──(hourly pull)──> collector (Python container)
+                                          │
+                                          ├─> raw/   (JSON + .FIT files, on disk)
+                                          └─> Postgres (normalized tables + views)
+                                                   │
+                                      Grafana on .244 (existing) → Postgres on .227 over LAN
+                                      Prometheus on .244 scrapes .227:9466/metrics
+                                      n8n + Ollama on .227 (same host) → morning briefing
+                                      (later) Home Assistant sensors
+```
+
+- **Stack location:** `/opt/docker/garmin/` on `.227`.
+- **Backups (prerequisite, added 2026-11-09):** `.227` had no scheduled backups. A `.227` copy of `backup_docker_to_nas.sh` plus a systemd timer (03:30 nightly, 7-day retention) runs first, before Phase 1. Postgres is captured by `/opt/docker/garmin/backup-pre.sh` (`pg_dump -Fc`), not by copying live data files. `raw/` is the real source of truth: the DB can be rebuilt from it with `normalize`.
+- **Why `.227`:** same host as n8n and Ollama for the briefing, and keeps load and change risk off `.244` (VRRP master, 39+ containers). The collector doesn't need the GPU, so GPU passthrough problems don't affect it.
+- **Language:** Python 3.12. Libraries: `garmin-connect-personal-api-python` (Garmin's official client, Apache-2.0: token caching + endpoint wrappers), `psycopg[binary]`, `fitdecode`, `prometheus-client`, `pydantic`. **No other dependencies without asking.**
+- **DB:** Postgres 16 in its own container, data in a named volume under the stack. Not shared with n8n's Postgres. Publish 5432 on the LAN interface only; Grafana connects with a read-only `grafana_ro` role.
+- **Secrets:** `.env` (git-ignored) holds `GARMIN_PERSONAL_API_KEY`, `PG_PASSWORD`. Never log the key or tokens.
+
+## Ground rules for the agent
+
+1. **Plan mode first.** Propose changes for the current phase, wait for approval, then edit.
+2. **Never commit to `main`.** One branch per phase (`phase-1-client`, …); I merge with `--no-ff` after reviewing the diff.
+3. **"Done" means a verification command I can run myself** and its expected output. Don't report a phase as complete until those commands pass live.
+4. **Real API over fixtures.** Response shapes come from what Phase 0 captured, not guesses. If an endpoint or field isn't in the captured samples, stop and ask.
+5. **No invented metrics.** Each derived number gets a docstring with the formula and its inputs.
+6. **Idempotent everything.** Re-running a sync or a backfill must not create duplicates (upsert on natural keys).
+7. **RunnerSidekick (`github.com/bennybar/RunnerSidekick`) is reference only.** Its ideas are fine to use, but don't copy its code. It's AGPL-3.0 and this repo isn't.
+
+---
+
+## Phase 0 — Discovery (me, by hand, ~1 hour)
+
+The goal is to find out what the Personal API actually returns before any code gets written.
+
+Known from Garmin's docs and official client:
+- Base URL `https://personal.connectapi.garmin.com`. The key is exchanged for a bearer token that lasts 24 h, with no refresh tokens (request a new one). Garmin emails about a week before the key expires.
+- Endpoints exist for sleep (`/sleep-service/...`), HRV (`/hrv-service/...`), Body Battery, daily summaries, heart rate, stress, activity search/detail, and FIT download (ZIP).
+
+- [x] Generate a Personal API key (done 2026-11-09). Note its expiry date: ______
+- [x] Run `phase0.sh` on `.227` (2026-11-09). All endpoints returned data.
+- [x] Findings written to `docs/API_NOTES.md` (2026-11-10).
+
+**Decision gate: passed.** Sleep and HRV are available with ~2 years of history. VO₂ max is stripped from API data. Garmin's own `activityTrainingLoad` is available per run.
+
+## Phase 1 — Client + raw store
+
+- `garmin/client.py`: thin wrapper around the official `GarminPersonalApiClient` + `PersonalApiAuthenticator`. On 401, force a token refresh once and retry. Adds retries with backoff on 429/5xx and spaces out requests (configurable, default 2 s). Token cache file lives in the container's data volume, mode 600.
+- `collector/sync.py`: for a date range, fetch each endpoint and write raw JSON to `raw/<endpoint>/<date>.json` and FIT files to `raw/fit/<activity_id>.fit`. Skips files that already exist unless `--force`.
+- CLI: `python -m collector sync --since 2026-11-01`.
+
+**Verify:**
+```bash
+docker compose run --rm collector sync --since $(date -d '-3 days' +%F)
+ls raw/sleep | tail -3            # three recent dates
+ls raw/fit | wc -l                # ≥ number of runs in those days
+docker compose logs collector | grep -iE 'apikey|bearer' && echo LEAK || echo ok
+```
+
+## Phase 2 — Schema + normalize
+
+Tables (natural keys in brackets):
+
+| Table | Key | Main columns |
+|---|---|---|
+| `runs` | `[activity_id]` | start_time, distance_m, duration_s, avg_hr, max_hr, avg_pace_s_per_km, elev_gain_m, avg_cadence, training_effect, type |
+| `run_laps` | `[activity_id, lap_no]` | distance_m, duration_s, avg_hr, avg_pace |
+| `run_samples` | `[activity_id, t_s]` | hr, speed, cadence, altitude (from FIT, downsampled to 5 s) |
+| `sleep_daily` | `[date]` | bedtime, wake_time, total_s, deep_s, light_s, rem_s, awake_s, awake_count, score, avg_sleep_hr, avg_sleep_stress, avg_respiration, avg_spo2 (single-day response is a flat object; see API_NOTES) |
+| `hrv_daily` | `[date]` | last_night_avg, weekly_avg, status (from `hrvSummary`) |
+| `wellness_daily` | `[date]` | resting_hr, body_battery_high/low, avg_stress |
+
+- Only running activities go into `runs*`: any `typeKey` matching `running`. Add an `indoor` boolean (true for `treadmill_running`). Other activity types go into a lightweight `activities` table (id, type, start, duration, training load) so total load counts cross-training.
+- `runs` also stores `activity_training_load`, `aerobic_te`, `anaerobic_te`, `stride_length`, `ground_contact_time`, `vertical_oscillation`, `avg_power` (all in `summaryDTO`).
+- `collector/normalize.py` reads `raw/` and upserts. Can be re-run from scratch to rebuild the DB.
+- Migrations: plain numbered SQL files in `migrations/`, applied in order.
+
+**Verify:**
+```bash
+docker compose exec db psql -U garmin -c "select count(*), min(start_time), max(start_time) from runs;"
+docker compose exec db psql -U garmin -c "select * from sleep_daily order by date desc limit 3;"
+# Compare one run and one night against Garmin Connect by eye: distance, time, avg HR, sleep total.
+```
+
+## Phase 3 — Backfill + schedule
+
+- `collector backfill` pages activities newest → oldest until the search returns empty (expect 400–800). For daily data it uses the range endpoints in ≤ 28-day chunks, walking back until ~30 consecutive empty days. Resumes from a checkpoint table and respects spacing/429s. Expected runtime: under 1 h.
+- Scheduling: the collector container runs `sync --since yesterday` every hour (simple loop with sleep, or supercronic). Then it normalizes.
+- `/metrics` on port 9466: `garmin_last_success_timestamp`, `garmin_sync_errors_total`, `garmin_api_key_expiry_timestamp`.
+- Add the scrape job to `/opt/docker/monitoring/prometheus/prometheus.yml`. Alert if no successful sync in 6 h or the key expires within 14 days.
+
+**Verify:** `curl -s localhost:9466/metrics | grep garmin_` shows a fresh timestamp. Run the backfill twice and confirm the row counts don't change.
+
+## Phase 4 — Derived metrics (SQL views)
+
+Sleep:
+- `sleep_vs_baseline`: last night vs the 28-day median for total sleep, deep+REM share, bedtime.
+- `sleep_consistency`: standard deviation of bedtime/wake time over 14 days.
+- `hrv_vs_baseline`: overnight HRV vs the 7-day mean and the 60-day mean ± 1 SD (green/yellow/red band).
+
+Runs:
+- `weekly_volume`: km, time, number of runs per ISO week.
+- `training_load`: Garmin's `activityTrainingLoad` summed per day across all activities (runs + cross-training); acute (7 d) vs chronic (28 d) ratio.
+- `aerobic_efficiency`: speed ÷ avg HR on easy runs (avg HR ≤ 150 bpm, configurable). Trending up means getting fitter.
+- `hr_drift`: first-half vs second-half pace:HR ratio per run from `run_samples` (aerobic decoupling %). Outdoor runs only.
+- `vo2_estimate` (optional): our own estimate from easy-run pace vs HR, labeled as an estimate. Garmin's VO₂ max isn't available through the API.
+
+**Readiness (simple, explainable):** green when HRV is in band, sleep is ≥ 90% of baseline, and the load ratio is under 1.3; otherwise yellow/red with the reason that triggered it. Make every threshold a config value.
+
+## Phase 5 — Grafana dashboards
+
+Add a Postgres datasource (`192.168.0.227:5432`, `grafana_ro`) to the existing Grafana on `.244`. Three dashboards, provisioned as JSON in `grafana/`:
+1. **This morning:** readiness light + reasons, last night's sleep vs baseline, HRV band chart (60 d), resting HR (60 d).
+2. **Runs:** weekly volume, load ratio, aerobic efficiency trend, table of recent runs with HR drift.
+3. **Run detail:** pick an activity → pace/HR/elevation over time, laps table.
+
+Later: put Grafana behind Authentik OIDC (already on the rollout list).
+
+## Phase 6 — Morning briefing (confirmed) + extras
+
+- **Morning briefing:** n8n on `.227`. Sleep data only exists after the watch syncs in the morning, so the briefing doesn't run at a fixed time. From 6:00 the collector checks every 15 min for today's sleep record. Once it lands (or at 10:00 as a fallback, saying sleep is missing), it triggers n8n, which pulls the readiness/sleep/runs views, has Ollama write a 4–6 line summary, and sends it. The model only rewords the numbers it's given; it doesn't calculate. One briefing per day (dedupe on date).
+- **Home Assistant:** a small REST endpoint (or MQTT) exposing `readiness`, `sleep_total_h`, `hrv_status` as sensors.
+- **Runner Sidekick:** If I still want its phone app, write a connector for it that reads from this DB instead of logging in to Garmin.
+
+---
+
+## Repo layout
+
+```
+garmin/                  # repo root → deployed to /opt/docker/garmin
+  docker-compose.yml
+  .env.example
+  collector/  garmin/  migrations/  grafana/
+  docs/API_NOTES.md  docs/DECISIONS.md
+  CONTRIBUTING.md        # same rules as labwatch
+  raw/  samples/         # git-ignored
+```
+
+## Decisions
+
+- 2026-11-09 — Use Garmin's official Python client instead of a hand-written one.
+- 2026-11-09 — Easy run = avg HR ≤ 150 bpm.
+- 2026-11-09 — Run the stack on `.227`, not `.244`. `.227` gets its own nightly `/opt/docker` backup first.
+- 2026-11-09 — Raw JSON + FIT files stay on `.227` local disk under `/opt/docker/garmin/raw` (no NFS mount). Backed up nightly to the Synology. No cloud copy needed; Garmin keeps the originals too.
+- 2026-11-09 — Morning briefing: yes, delivered as a short Home Assistant push notification to my phone (n8n calls HA's `notify.mobile_app_<phone>` service with a long-lived token). Keep it short enough to read on the lock screen; tapping it opens the Grafana "This morning" dashboard.
+
+## Open questions for me
+
+- None right now.
