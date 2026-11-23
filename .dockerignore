@@ -1,0 +1,13 @@
+# Build context hygiene: never ship secrets or health data to the daemon.
+.git
+.gitignore
+.env
+.env.*
+data/
+raw/
+samples/
+**/__pycache__
+**/*.pyc
+.venv/
+*.log
+reasonix.toml

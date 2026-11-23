@@ -1,0 +1,19 @@
+[permissions]
+mode = "ask"
+allow = [
+  "Bash(git status:*)", "Bash(git diff:*)", "Bash(git log:*)", "Bash(ls:*)",
+  "Bash(python3 -m py_compile:*)", "Bash(python3 -m collector:*)",
+  "Bash(python3 -m unittest:*)", "Bash(python3 tests/:*)",
+  "Edit(garmin/**)", "Edit(collector/**)", "Edit(tests/**)", "Edit(docs/**)",
+]
+deny = [
+  "Bash(ssh:*)", "Bash(scp:*)", "Bash(rsync:*)", "Bash(sudo:*)",
+  "Bash(git push:*)", "Bash(git commit:*)", "Bash(rm -rf:*)",
+  "Bash(curl:*)", "Bash(wget:*)",
+  "Edit(reasonix.toml)", "Edit(.gitignore)",
+]
+
+[sandbox]
+forbid_read = ["${HOME}/.ssh"]
+bash = "enforce"
+network = false

@@ -24,10 +24,76 @@ Raw samples: `~/garmin-phase0/samples/` on `.227` (git-ignored; copy into `sampl
 | daily summaries | `/usersummary-service/v2/dailysummaries?startDate=&endDate=` | Resting HR is expected here; confirm the field name |
 | heart rate (day) | `/wellness-service/wellness/dailyHeartRate?date=` | ~31 KB/day; intraday samples. Not needed for MVP |
 | HR zones | `/biometric-service/heartRateZones/v2` | |
-| stress | `/usersummary-service/stats/stress/daily/{start}/{end}` | |
+| stress | `/usersummary-service/stats/stress/daily/{start}/{end}` | **Max 28 days per request** (29+ → `400` with an empty body); flat array, one entry per day (`calendarDate`, `values`) |
 | activity search | `/activitylist-service/activities/search/activities?start=&limit=[&startDate=&endDate=&activityType=]` | **Sorted newest first.** `start` is an offset |
 | activity detail | `/activity-service/activity/{id}` | Summary in `summaryDTO` |
 | FIT download | `/download-service/files/activity/{id}` | ZIP containing `<id>_ACTIVITY.fit` (~75 KB for one run) |
+
+## Range length per request
+
+Measured against the live API on `.227` (2026-11-23, Phase 1 follow-up):
+
+| Endpoint | Longest range accepted | Evidence |
+|---|---|---|
+| sleep summaries, hrv summaries, body battery, daily summaries | 31 days (a whole calendar month) | `2026-10-01..2026-10-31` → `200` |
+| **stress** | **28 days** | `2026-10-01..2026-10-28` → `200`; `..2026-10-29` → **`400` with an empty body (`{}`)** |
+| activity search | range-limited only by paging | `start`/`limit` as the offset/page size |
+
+So the collector keeps the **calendar-month grid**
+(`raw/<endpoint>/<YYYY-MM>.json`) for every endpoint: from the 1st of the month
+to the month end, clipped to today so no future date is ever sent.
+
+**stress is the exception.** A month does not fit in one request, so its month
+file is built from two: the **1st..15th** and the **16th..month end** (≤ 16 days
+each), with the two day arrays concatenated in `calendarDate` order into the one
+`raw/stress/<YYYY-MM>.json`. A stress response is a flat JSON array with one
+entry per day (`calendarDate`, `values`), which is what makes the merge a plain
+concatenation. If either half fails, the month file is not written at all: it
+stays missing, counts as **one** failed file for that run, and the next run
+retries it — the same way a 4xx for one night is retried.
+
+The probe below re-checks these limits if Garmin ever changes them. One run asks
+for 31 days on each endpoint (6 requests, ~12 s at the default 2 s spacing,
+retries off so a refusal is immediate). Expected: five `ok` lines, plus
+`FAIL ... HttpError: HTTP 400` for **stress** — that failure is the reason for
+the split, not a regression. Anything else failing means the grid itself has to
+move to fixed 28-day blocks anchored at 2000-01-03.
+
+```bash
+cd /opt/docker/garmin
+docker compose run --rm --entrypoint python collector - <<'PY'
+from datetime import date
+from collector.config import Settings
+from garmin.client import GarminClient
+
+settings = Settings.from_env()
+start, end = date(2026, 10, 1), date(2026, 10, 31)   # 31 days, already past
+calls = {
+    "sleep summaries": lambda c: c.sleep_summaries(start, end),
+    "hrv summaries": lambda c: c.hrv_summaries(start, end),
+    "body battery": lambda c: c.body_battery(start, end),
+    "daily summaries": lambda c: c.daily_summaries(start, end),
+    "stress": lambda c: c.stress(start, end),
+    "activity search": lambda c: c.activities(
+        offset=0, limit=20, start=start, end=end
+    ),
+}
+with GarminClient(
+    api_key=settings.api_key,
+    token_cache_file=settings.token_cache_file,
+    spacing_s=settings.spacing_s,
+    max_attempts=1,
+    timeout_s=settings.timeout_s,
+) as client:
+    for label, call in calls.items():
+        try:
+            payload = call(client)
+            size = len(payload) if hasattr(payload, "__len__") else "?"
+            print(f"ok   {label:16s} entries={size}")
+        except Exception as exc:
+            print(f"FAIL {label:16s} {type(exc).__name__}: {exc}")
+PY
+```
 
 ## Sleep fields (single-day response, top level)
 
@@ -60,4 +126,4 @@ Runs = any `typeKey` matching `running` (covers `trail_running` if it appears). 
 ## Backfill estimate (at 2 s spacing)
 
 - Activities: ≤ 800 × (detail + FIT) ≈ 1,600 requests ≈ **under 1 h**. Only runs need FIT + detail; other types can be search-list rows only.
-- Daily data: use the range endpoints in ≤ 28-day chunks (sleep summaries, HRV, body battery, daily summaries, stress) ≈ 5 calls per chunk × ~40 chunks ≈ 200 requests ≈ **7 min**. Fall back to per-day sleep only if the summaries lack fields we need.
+- Daily data: one request per endpoint per **calendar month**, except stress which needs two → 6 calls × ~35 months back to 2024 ≈ 210 requests ≈ **7 min** — plus one activity search per month. That is coarser than Phase 0's ≤ 28-day chunks and needs fewer requests overall. Fall back to per-day sleep only if the summaries lack fields we need.
