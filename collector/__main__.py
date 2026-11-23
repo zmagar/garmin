@@ -7,6 +7,9 @@ file. The single machine-readable summary line goes to stdout so
 * ``done: ...``   the range was handled, every file is in place (exit 0);
 * ``failed: ...`` the range was handled but some files failed (exit 1), for
   example a 4xx for one run; re-running retries exactly those files.
+
+A fatal error is logged as one truncated line (300 characters) so an HTML error
+page from Garmin cannot flood the log.
 """
 
 from __future__ import annotations
@@ -25,11 +28,14 @@ from garmin.client import (
 from garmin_personal_api import GarminPersonalApiError
 
 from .config import ConfigError, Settings
-from .sync import SyncError, sync
+from .sync import SyncError, one_line, sync
 
 __all__ = ["main"]
 
 log = logging.getLogger("collector")
+
+#: Longest fatal error message kept in the log; the rest is cut off.
+FATAL_ERROR_LIMIT = 300
 
 
 def _iso_date(value: str) -> date:
@@ -101,6 +107,14 @@ def _run_sync(args: argparse.Namespace, settings: Settings) -> int:
             flush=True,
         )
         return 2
+    if args.since > settings.today:
+        print(
+            f"error: --since {args.since} is in the future "
+            f"(today is {settings.today})",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 2
 
     log.info(
         "sync %s..%s force=%s refresh_days=%d spacing=%ss raw=%s",
@@ -139,7 +153,7 @@ def _run_sync(args: argparse.Namespace, settings: Settings) -> int:
         TransportError,
         OSError,
     ) as exc:
-        log.error("sync failed: %s", exc)
+        log.error("sync failed: %s", one_line(exc, FATAL_ERROR_LIMIT))
         return 1
 
     summary = (
