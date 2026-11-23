@@ -1,0 +1,26 @@
+# Phase 1: collector only. Postgres/Grafana arrive in later phases.
+services:
+  collector:
+    build: .
+    image: garmin-collector:phase1
+    working_dir: /app
+    # Write raw/ and data/ as the host user so nothing ends up root-owned.
+    user: "${UID:-1000}:${GID:-1000}"
+    env_file:
+      - .env
+    environment:
+      # Tuning knobs; defaults match the code, override them in .env.
+      REQUEST_SPACING_S: ${REQUEST_SPACING_S:-2}
+      MAX_ATTEMPTS: ${MAX_ATTEMPTS:-5}
+      REQUEST_TIMEOUT_S: ${REQUEST_TIMEOUT_S:-30}
+      ACTIVITY_PAGE_LIMIT: ${ACTIVITY_PAGE_LIMIT:-20}
+      REFRESH_DAYS: ${REFRESH_DAYS:-2}
+      # Bearer-token cache lives in the /data volume (the client library writes
+      # it with mode 600).
+      TOKEN_CACHE_FILE: /data/token.json
+      # Decides what "today" means for --until and the REFRESH_DAYS window.
+      TZ: ${TZ:-America/Los_Angeles}
+    volumes:
+      - ./data:/data
+      - ./raw:/app/raw
+    restart: "no"

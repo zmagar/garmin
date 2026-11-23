@@ -1,0 +1,3 @@
+# Garmin's official Personal API client. It pulls in `requests` (requests<3,>=2.31)
+# as its own dependency; Phase 1 needs nothing else beyond the standard library.
+garmin-connect-personal-api-python==1.1.0
