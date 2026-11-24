@@ -12,6 +12,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY garmin ./garmin
 COPY collector ./collector
+# `python -m collector migrate` applies these from /app/migrations.
+COPY migrations ./migrations
 
 # Bind-mounted at run time from ./data and ./raw, so the compose path takes its
 # ownership from the host. These copies only keep an ad-hoc `docker run` as the

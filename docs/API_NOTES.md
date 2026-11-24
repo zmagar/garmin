@@ -17,14 +17,14 @@ Raw samples: `~/garmin-phase0/samples/` on `.227` (git-ignored; copy into `sampl
 |---|---|---|
 | profile | `/userprofile-service/userprofile/settings` | |
 | sleep (one day) | `/sleep-service/sleep/dailySleep?date=` | **Flat object**, not wrapped in `dailySleepDTO` |
-| sleep summaries | `/sleep-service/sleep/dailySleepSummariesByDate?startDate=&endDate=` | ~3.8 KB/day; check whether each entry carries the same fields as the single-day call (if so, use it for backfill) |
+| sleep summaries | `/sleep-service/sleep/dailySleepSummariesByDate?startDate=&endDate=` | ~3.8 KB/day. **Confirmed:** each entry carries the same fields as the single-day call (45 shared fields, values identical on the night compared in Phase 2), plus `breathingDisruptionSeverity`, `dailyNapDTOS`, `kidSleepNote` |
 | hrv (one day) | `/hrv-service/hrv/{date}` | `hrvSummary` + `hrvReadings` (overnight samples) |
-| hrv summaries | `/hrv-service/hrv/daily/{start}/{end}` | |
-| body battery | `/wellness-service/wellness/bodyBattery/reports/daily?startDate=&endDate=` | |
-| daily summaries | `/usersummary-service/v2/dailysummaries?startDate=&endDate=` | Resting HR is expected here; confirm the field name |
+| hrv summaries | `/hrv-service/hrv/daily/{start}/{end}` | **Wrapper object** `{"hrvSummaries": [...], "userProfilePk": N}` — one entry per day |
+| body battery | `/wellness-service/wellness/bodyBattery/reports/daily?startDate=&endDate=` | Flat array, one entry per day: `date`, `charged`, `drained`, `bodyBatteryValuesArray` = `[[epoch_ms, level], ...]` (only **2 points per day** in the capture, so max/min of that array is Garmin's own high/low) |
+| daily summaries | `/usersummary-service/v2/dailysummaries?startDate=&endDate=` | **Wrapper object** `{"data": [...]}`. Resting HR is `data[].heartRate.restingValue` (Phase 2, confirmed) |
 | heart rate (day) | `/wellness-service/wellness/dailyHeartRate?date=` | ~31 KB/day; intraday samples. Not needed for MVP |
 | HR zones | `/biometric-service/heartRateZones/v2` | |
-| stress | `/usersummary-service/stats/stress/daily/{start}/{end}` | **Max 28 days per request** (29+ → `400` with an empty body); flat array, one entry per day (`calendarDate`, `values`) |
+| stress | `/usersummary-service/stats/stress/daily/{start}/{end}` | **Max 28 days per request** (29+ → `400` with an empty body); flat array, one entry per day: `{calendarDate, values}`, where **`values` is an object** — `overallStressLevel`, `highStressDuration`, `lowStressDuration`, `mediumStressDuration`, `restStressDuration` (seconds). `overallStressLevel` is Garmin's daily average; `daily_summaries[].stress.avgLevel` carries the same number |
 | activity search | `/activitylist-service/activities/search/activities?start=&limit=[&startDate=&endDate=&activityType=]` | **Sorted newest first.** `start` is an offset |
 | activity detail | `/activity-service/activity/{id}` | Summary in `summaryDTO` |
 | FIT download | `/download-service/files/activity/{id}` | ZIP containing `<id>_ACTIVITY.fit` (~75 KB for one run) |
@@ -47,7 +47,7 @@ to the month end, clipped to today so no future date is ever sent.
 file is built from two: the **1st..15th** and the **16th..month end** (≤ 16 days
 each), with the two day arrays concatenated in `calendarDate` order into the one
 `raw/stress/<YYYY-MM>.json`. A stress response is a flat JSON array with one
-entry per day (`calendarDate`, `values`), which is what makes the merge a plain
+entry per day (`{calendarDate, values}`), which is what makes the merge a plain
 concatenation. If either half fails, the month file is not written at all: it
 stays missing, counts as **one** failed file for that run, and the next run
 retries it — the same way a 4xx for one night is retried.
@@ -97,11 +97,17 @@ PY
 
 ## Sleep fields (single-day response, top level)
 
-`calendarDate`, `sleepStartTimestampLocal/GMT`, `sleepEndTimestampLocal/GMT`, `sleepTimeSeconds`, `deepSleepSeconds`, `lightSleepSeconds`, `remSleepSeconds`, `awakeSleepSeconds`, `unmeasurableSleepSeconds`, `napTimeSeconds`, `awakeCount`, `avgHeartRate`, `avgSleepStress`, `averageRespirationValue` (+ lowest/highest), `averageSpO2Value` (+ lowest/highest, `averageSpO2HRSleep`), `sleepScores` (nested: per-component qualifiers + overall score; confirm the exact path of the overall value from the sample), `sleepNeed`, `nextSleepNeed`, `sleepScoreFeedback`, `sleepScoreInsight`, `sleepWindowConfirmed`, `retro`, `userNote`.
+`calendarDate`, `sleepStartTimestampLocal/GMT`, `sleepEndTimestampLocal/GMT`, `sleepTimeSeconds`, `deepSleepSeconds`, `lightSleepSeconds`, `remSleepSeconds`, `awakeSleepSeconds`, `unmeasurableSleepSeconds`, `napTimeSeconds`, `awakeCount`, `avgHeartRate`, `avgSleepStress`, `averageRespirationValue` (+ lowest/highest), `averageSpO2Value` (+ lowest/highest, `averageSpO2HRSleep`), `sleepScores` (nested: per-component qualifiers + the overall score at **`sleepScores.overall.value`**, with `sleepScores.overall.qualifierKey`; confirmed in Phase 2), `sleepNeed`, `nextSleepNeed`, `sleepScoreFeedback`, `sleepScoreInsight`, `sleepWindowConfirmed`, `retro`, `userNote`.
+
+A day the watch was not worn comes back as an object with **every field null**
+(`calendarDate` included) — not an error. Phase 2 turns that into no row at all.
 
 ## HRV fields
 
-`hrvSummary`: `calendarDate`, `lastNightAvg`, `weeklyAvg`, `status` (e.g. `BALANCED`); baseline fields likely also present (check the sample). `hrvReadings`: timestamped overnight values.
+`hrvSummary`: `calendarDate`, `lastNightAvg`, `weeklyAvg`, `status` (e.g. `BALANCED`), plus `lastNight5MinHigh`, `feedbackPhrase` and a `baseline` object
+(`balancedLow`, `balancedUpper`, `lowUpper`, `markerValue`) — confirmed in the
+sample; the month file carries the same fields per day, wrapped as
+`{"hrvSummaries": [...]}`. `hrvReadings`: timestamped overnight values.
 
 ## Run fields (`activity/{id}` → `summaryDTO`)
 
@@ -127,3 +133,73 @@ Runs = any `typeKey` matching `running` (covers `trail_running` if it appears). 
 
 - Activities: ≤ 800 × (detail + FIT) ≈ 1,600 requests ≈ **under 1 h**. Only runs need FIT + detail; other types can be search-list rows only.
 - Daily data: one request per endpoint per **calendar month**, except stress which needs two → 6 calls × ~35 months back to 2024 ≈ 210 requests ≈ **7 min** — plus one activity search per month. That is coarser than Phase 0's ≤ 28-day chunks and needs fewer requests overall. Fall back to per-day sleep only if the summaries lack fields we need.
+
+## Confirmed in Phase 2 (normalize)
+
+Re-read of the same samples while building the normalized tables. These are the
+facts `collector/parse.py` relies on, checked field by field.
+
+### Sleep
+
+- Single-day `dailySleep` and a `dailySleepSummariesByDate` entry have the same
+  shape: of 48 keys, **45 are shared and identical** on the one night present in
+  both samples (2026-11-08). The summary entry adds `breathingDisruptionSeverity`,
+  `dailyNapDTOS`, `kidSleepNote`.
+- Overall score path: `sleepScores.overall.value` (+ `.qualifierKey`). Present on
+  2-year-old nights too.
+- A night without data is an object with every field null, `calendarDate`
+  included (2021-11-10 sample). No date ⇒ no row.
+- `avgHeartRate` is null on the 2024-11-09 sample while everything else is
+  populated, so it must be nullable, not zero.
+
+### HRV
+
+- The month endpoint returns `{"hrvSummaries": [...], "userProfilePk": N}` — a
+  wrapper object, **not** a bare array. Each entry: `calendarDate`,
+  `lastNightAvg`, `weeklyAvg`, `lastNight5MinHigh`, `status`, `feedbackPhrase`,
+  `baseline{balancedLow, balancedUpper, lowUpper, markerValue}`.
+- No unit is carried anywhere in the payload; the numbers are on Garmin's ms
+  (rMSSD) scale.
+
+### Wellness
+
+- `dailysummaries` → `{"data": [...]}`; resting HR is
+  `data[].heartRate.restingValue` (53 on 2026-11-08, same as
+  `dailyHeartRate.restingHeartRate`).
+- `bodyBattery/reports/daily` → `[].bodyBatteryValuesArray` holds **2 points**
+  per day (`[[epoch_ms, level], ...]`). Max/min of those points equals
+  `daily_summaries[].bodyBattery.maxValue/minValue` on all 7 checked days.
+- `stress/daily/{start}/{end}` → `[].values` is an **object**
+  (`overallStressLevel`, `*StressDuration` in seconds), not a value array.
+  `overallStressLevel` equals `daily_summaries[].stress.avgLevel` on all 7 days.
+
+### Activities (search list) vs activity detail
+
+- List rows carry `activityTrainingLoad` (20/20) and `elevationGain`
+  (13/20 — absent for `treadmill_running`, `elliptical`, `indoor_cycling`).
+  `beginTimestamp` (epoch ms) is present in all rows and is the cleanest UTC
+  start; `startTimeGMT` is the same instant spelled `"YYYY-MM-DD HH:MM:SS"`.
+- Activity detail spells `startTimeGMT`/`startTimeLocal` with a `T` and a
+  fractional second (`"2026-11-09T00:37:30.0"`), and the zone is only in
+  `timeZoneUnitDTO.timeZone` — the payload never carries a UTC offset.
+- Detail has **no `lapDTOs`**; laps must come from the FIT. `summaryDTO` has no
+  `aerobicTrainingEffect` key: Garmin's aerobic Training Effect is
+  `summaryDTO.trainingEffect` (`trainingEffectLabel` confirms it), and the list
+  row calls the same number `aerobicTrainingEffect`.
+- `summaryDTO.elevationGain` is **unconfirmed** — the only detail sample is a
+  treadmill run, which has no elevation field. `runs.elev_gain_m` therefore falls
+  back to the activity-list row's `elevationGain`.
+
+### FIT (`<id>_ACTIVITY.fit`)
+
+Verified by decoding the binary of the sample run (1299 records, 2 laps):
+
+| Fact | Evidence |
+|---|---|
+| `lap` field numbers | `total_elapsed_time` 7, `total_timer_time` 8, `total_distance` 9 (/100), `avg_speed` 13 / `enhanced_avg_speed` 110 (/1000), `max_speed` 14 / `enhanced_max_speed` 111, `avg_heart_rate` 15, `max_heart_rate` 16, `avg_cadence` 17, `avg_power` 19, `total_ascent` 21, `total_descent` 22 |
+| `session` field numbers | `start_time` 2, `total_elapsed_time` 7, `total_distance` 9, `avg_heart_rate` 16, `max_heart_rate` 17, `avg_cadence` 18, `avg_power` 20 (`enhanced_avg_speed` 124) |
+| `record` field numbers | `heart_rate` 3, `cadence` 4, `distance` 5 (/100), `power` 7, `enhanced_speed` 73 (/1000), `fractional_cadence` 53, `altitude` 2 / `enhanced_altitude` 78 (/5, −500) |
+| Cadence unit | per leg: laps carry 71 and 70 rpm while the API's `averageRunCadence` is 142.58 spm — a factor of 2 |
+| No altitude | this indoor run records no `altitude`/`enhanced_altitude` at all, and no GPS (`position_lat`/`position_long`); so both map to NULL and the semicircle conversion stays unverified |
+| Invalid sentinels | `0xFFFF` (uint16), `0x7FFFFFFF` (sint32) appear for "no value" (e.g. `total_ascent` on a treadmill) and must become NULL, never a number |
+| Ground contact | `stance_time` 40 / `stance_time_percent` 41 are `0xFFFF` in every record of this file, so per-sample GCT is unavailable here (the API's `summaryDTO.groundContactTime` is 324 ms) |

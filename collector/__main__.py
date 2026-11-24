@@ -1,12 +1,17 @@
-"""CLI entry point: ``python -m collector sync --since YYYY-MM-DD``.
+"""CLI entry point.
+
+    python -m collector sync --since YYYY-MM-DD      # Garmin API -> raw/
+    python -m collector migrate                      # apply migrations/*.sql
+    python -m collector normalize [--since D | --all]  # raw/ -> Postgres
 
 Logs go to stderr, one line per HTTP request plus one line per stored/skipped
-file. The single machine-readable summary line goes to stdout so
-``... | tee sync.log`` captures both streams and ``grep '^done'`` works:
+file. The single machine-readable summary line goes to stdout, so
+``... | tee run.log`` captures both streams and ``grep '^done'`` works:
 
-* ``done: ...``   the range was handled, every file is in place (exit 0);
-* ``failed: ...`` the range was handled but some files failed (exit 1), for
-  example a 4xx for one run; re-running retries exactly those files.
+* ``done: ...``         sync handled the range, every file is in place (exit 0);
+* ``failed: ...``       sync handled the range but some files failed (exit 1);
+* ``migrate: applied=N skipped=M``   migrations are up to date (exit 0);
+* ``normalized: files=N rows=M failed=K``   raw/ is loaded (exit 0, or 1 if K>0).
 
 A fatal error is logged as one truncated line (300 characters) so an HTML error
 page from Garmin cannot flood the log.
@@ -16,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import sys
 from datetime import date
 
@@ -27,7 +33,7 @@ from garmin.client import (
 )
 from garmin_personal_api import GarminPersonalApiError
 
-from .config import ConfigError, Settings
+from .config import ConfigError, DbSettings, Settings, raw_dir_from_env
 from .sync import SyncError, one_line, sync
 
 __all__ = ["main"]
@@ -50,7 +56,7 @@ def _iso_date(value: str) -> date:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m collector",
-        description="Fetch Garmin Connect data into the local raw store.",
+        description="Fetch Garmin Connect data into the local raw store, and load it into Postgres.",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -82,6 +88,40 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="refetch files that already exist",
     )
+
+    subparsers.add_parser(
+        "migrate",
+        help="apply pending migrations/*.sql (safe to re-run)",
+        description=(
+            "Apply the numbered SQL files in migrations/ in order, recording "
+            "each in schema_migrations, and set the grafana_ro password from "
+            "GRAFANA_RO_PASSWORD."
+        ),
+    )
+
+    normalize_parser = subparsers.add_parser(
+        "normalize",
+        help="load raw/ into Postgres (safe to re-run)",
+        description=(
+            "Parse the files in raw/ and upsert them into the normalized "
+            "tables. By default only files modified since the last successful "
+            "run are read; --all rebuilds everything from scratch."
+        ),
+    )
+    mode = normalize_parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--since",
+        type=_iso_date,
+        default=None,
+        metavar="YYYY-MM-DD",
+        help="re-read every file but only load rows dated on or after this date",
+    )
+    mode.add_argument(
+        "--all",
+        action="store_true",
+        help="re-read every file, ignoring the last-run watermark",
+    )
+
     return parser
 
 
@@ -169,19 +209,93 @@ def _run_sync(args: argparse.Namespace, settings: Settings) -> int:
     return 0
 
 
+def _database_failures() -> tuple[type[BaseException], ...]:
+    """Errors a database command reports as one line instead of a traceback.
+
+    ``psycopg`` is imported here (not at module level) so that ``sync`` and the
+    offline test suite never need the driver.
+    """
+    from .db import DbError, database_errors
+
+    return (ConfigError, DbError, OSError, ValueError) + database_errors()
+
+
+def _run_migrate(args: argparse.Namespace) -> int:
+    from . import db
+
+    db_settings = DbSettings.from_env()
+    password = (os.environ.get("GRAFANA_RO_PASSWORD") or "").strip()
+    log.info("migrate: target %s", db_settings.describe())
+    try:
+        with db.connect(db_settings) as conn:
+            applied, skipped = db.migrate(conn, grafana_ro_password=password)
+    except _database_failures() as exc:
+        log.error("migrate failed: %s", one_line(exc, FATAL_ERROR_LIMIT))
+        return 1
+    print(f"migrate: applied={len(applied)} skipped={len(skipped)}", flush=True)
+    return 0
+
+
+def _run_normalize(args: argparse.Namespace) -> int:
+    from . import db
+    from .normalize import run as run_normalize
+
+    db_settings = DbSettings.from_env()
+    raw_dir = raw_dir_from_env()
+    explicit = args.all or args.since is not None
+    log.info(
+        "normalize: raw=%s target=%s since=%s all=%s",
+        raw_dir,
+        db_settings.describe(),
+        args.since,
+        args.all,
+    )
+    try:
+        with db.connect(db_settings) as conn:
+            sink = db.DbSink(conn)
+            # The watermark is this run's start time, not its end: a file that
+            # lands while we are running is picked up by the next run.
+            started_at = db.now(conn)
+            watermark = None if explicit else db.last_success_at(conn)
+            stats = run_normalize(
+                sink=sink,
+                raw_dir=raw_dir,
+                since=args.since,
+                all_=args.all,
+                watermark=watermark,
+            )
+            if not stats.failed:
+                db.set_last_success_at(conn, started_at)
+    except _database_failures() as exc:
+        log.error("normalize failed: %s", one_line(exc, FATAL_ERROR_LIMIT))
+        return 1
+
+    print(stats.line(), flush=True)
+    if stats.failed:
+        log.error(
+            "%d file(s) failed; the watermark was not advanced, so the next run "
+            "retries them",
+            stats.failed,
+        )
+        return 1
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
     _configure_logging()
 
     try:
-        settings = Settings.from_env()
+        if args.command == "sync":
+            return _run_sync(args, Settings.from_env())
+        if args.command == "migrate":
+            return _run_migrate(args)
+        if args.command == "normalize":
+            return _run_normalize(args)
     except ConfigError as exc:
         print(f"error: {exc}", file=sys.stderr, flush=True)
         return 1
-
-    if args.command == "sync":
-        return _run_sync(args, settings)
 
     parser.error(f"unknown command {args.command!r}")
     return 2

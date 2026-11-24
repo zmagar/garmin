@@ -1,6 +1,7 @@
 # Phase 2 plan — Postgres + normalize
 
-**Status:** proposed, awaiting approval. Nothing below is implemented yet.
+**Status:** approved and implemented (2026-11-23); see §9 for the answers that
+shaped it. `docs/PHASE2_VERIFY.md` is the acceptance test.
 **Branch:** `phase-2-db` (no commits; Alex reviews the diff).
 **Scope:** `db` service, migrations, normalized tables, `collector migrate`, `collector normalize`, backups, docs.
 **Out of scope (Phases 3–5):** scheduling, backfill command, `/metrics`, derived metrics/views, Grafana dashboards.
@@ -28,10 +29,14 @@ lap/record field numbers, scales and units).
 | `collector/__main__.py` | change | Adds `migrate` and `normalize [--since\|--all]` subcommands; imports `db`/`normalize` **inside** the handlers so `python3 -m unittest` never needs `psycopg`. The `sync` path is untouched. |
 | `docker-compose.yml` | change | §4. |
 | `Dockerfile` | change | `COPY migrations ./migrations` (the image must carry the SQL for `migrate`). |
-| `requirements.txt` | change | `psycopg[binary]==3.2.3`, `fitdecode==0.10.0` (exact pins). |
+| `requirements.txt` | change | `psycopg[binary]==3.3.9`, `fitdecode==0.11.0` (exact pins). |
 | `.env.example` | change | `PG_PASSWORD=` and `GRAFANA_RO_PASSWORD=`, both empty, commented. |
 | `tests/test_parse.py` | create | Offline unit tests for every JSON parser. Fixtures copy the *shape* of the samples with made-up values — no real health data in `tests/`. |
-| `tests/test_fit.py` | create | FIT adapter + downsample tests over a **synthetic** FIT built byte-by-byte inside the test (made-up values); `skipUnless(fitdecode)` so `python3 -m unittest` still runs anywhere. |
+| `tests/test_fit.py` | create | FIT adapter + downsample tests over a **synthetic** FIT built byte-by-byte inside the test (made-up values); `skipUnless(fitdecode)` so `python3 -m unittest` still runs anywhere, plus a container run where they must not skip. |
+| `tests/test_normalize.py` | create | The orchestration, with an in-memory sink: full run, no-op re-run, `--all`, `--since`, per-file transactions, a broken file counted instead of fatal, stale rows pruned, and the two guarantees in §5. |
+| `tests/test_db.py` | create | The SQL layer without a database: a stand-in for `psycopg.sql` plus a recording fake connection, pinning the upsert statement, parameter order, chunking, bounded deletes, migration bookkeeping, and the watermark rule of the `normalize` command. |
+| `tests/support.py` | create | `QuietLogs`, the one shared helper that keeps a deliberately noisy path off the terminal. |
+| `tests/fixtures.py` | create | Payload builders: the *shape* of the samples with invented values, shared by the three test modules. |
 | `docs/PHASE2_VERIFY.md` | create | The verification command list with expected output, plus the sleep per-day↔summary comparison snippet (§6). |
 | `backup-pre.sh` | create | mode `755`, §7. |
 | `PLAN.md` | change | Phase 2 rewritten to what was built + a `## Decisions` entry. |
@@ -70,8 +75,10 @@ already-recorded versions are skipped, so a second `migrate` is a no-op.
 --
 -- Units live in the column names. Values are stored as Garmin sends them; the
 -- only conversions are the ones the name announces: epoch ms -> timestamptz,
--- FIT scale/offset (total_distance/100, *_speed/1000, altitude/5-500) and
--- 1000 / speed -> *_pace_s_per_km (documented on the column itself).
+-- FIT scale/offset (total_distance/100, *_speed/1000, altitude/5-500),
+-- 1000 / speed -> *_pace_s_per_km, and FIT per-leg cadence -> steps/min
+-- (x2, with fractional_cadence added first). Every conversion is documented on
+-- the column it affects.
 
 -- ---------------------------------------------------------------- sleep ----
 create table sleep_daily (
@@ -96,8 +103,9 @@ create table sleep_daily (
 
 comment on table sleep_daily is
     'One row per night. raw/sleep/<date>.json (flat dailySleep object) wins; '
-    'when that file is absent the entry for the same date in '
-    'raw/sleep_summaries/<YYYY-MM>.json fills the row (identical payload shape).';
+    'when that file does not exist the entry for the same date in '
+    'raw/sleep_summaries/<YYYY-MM>.json fills the row (identical payload shape). '
+    'A date that has a per-day file is never taken from the summaries.';
 comment on column sleep_daily.date                    is 'calendarDate, YYYY-MM-DD (no date -> no row)';
 comment on column sleep_daily.bedtime                 is 'sleepStartTimestampGMT, epoch ms -> UTC';
 comment on column sleep_daily.wake_time               is 'sleepEndTimestampGMT, epoch ms -> UTC';
@@ -135,7 +143,7 @@ comment on table hrv_daily is
     'The single-day /hrv-service/hrv/{date} response nests the same fields under '
     'hrvSummary; normalize does not read it.';
 comment on column hrv_daily.date                       is 'hrvSummaries[].calendarDate';
-comment on column hrv_daily.last_night_avg_ms          is 'hrvSummaries[].lastNightAvg -- payload carries no unit; Garmin reports HRV on the ms (rMSSD) scale, flagged as an inference';
+comment on column hrv_daily.last_night_avg_ms          is 'hrvSummaries[].lastNightAvg -- the payload carries no unit; Garmin reports HRV on the ms (rMSSD) scale, so _ms is an inference, not a field name';
 comment on column hrv_daily.weekly_avg_ms              is 'hrvSummaries[].weeklyAvg';
 comment on column hrv_daily.last_night_5min_high_ms    is 'hrvSummaries[].lastNight5MinHigh';
 comment on column hrv_daily.baseline_balanced_low_ms   is 'hrvSummaries[].baseline.balancedLow (Garmin personal baseline; useful in Phase 4)';
@@ -156,13 +164,16 @@ create table wellness_daily (
 );
 
 comment on table wellness_daily is
-    'One row per day, assembled from three month files of the same month; '
-    'source_file lists every file that contributed, comma-separated.';
+    'One row per day, assembled from the three month files of the same month '
+    '(daily_summaries, body_battery, stress); source_file lists every file that '
+    'contributed, comma-separated. Normalize rebuilds a whole month at once: if '
+    'any of the three files changed, all three of that month are re-read, so a '
+    'column can never be NULLed by a file that was not re-read.';
 comment on column wellness_daily.date              is 'daily_summaries[].calendarDate / body_battery[].date / stress[].calendarDate';
 comment on column wellness_daily.resting_hr_bpm    is 'raw/daily_summaries/<YYYY-MM>.json -> data[].heartRate.restingValue';
 comment on column wellness_daily.body_battery_high is 'raw/body_battery/<YYYY-MM>.json -> [].bodyBatteryValuesArray[*][1] max (Garmin''s own curve; agrees with daily_summaries[].bodyBattery.maxValue on every checked day)';
 comment on column wellness_daily.body_battery_low  is 'raw/body_battery/<YYYY-MM>.json -> [].bodyBatteryValuesArray[*][1] min';
-comment on column wellness_daily.avg_stress        is 'raw/stress/<YYYY-MM>.json -> [].values.overallStressLevel (Garmin''s daily average; no averaging of our own)';
+comment on column wellness_daily.avg_stress        is 'raw/stress/<YYYY-MM>.json -> [].values.overallStressLevel (Garmin''s daily average; we never average readings ourselves)';
 
 -- ----------------------------------------------------------- activities ----
 create table activities (
@@ -183,10 +194,11 @@ create index activities_start_time_idx on activities (start_time desc);
 
 comment on table activities is
     'Every row of every raw/activities/<YYYY-MM>.json, all activity types. '
-    'This is the cross-training load table (Phase 4 sums it per day).';
+    'This is the cross-training load table (Phase 4 sums it per day) and the '
+    'source of the elevation fallback used by runs.';
 comment on column activities.activity_id            is 'activityId';
 comment on column activities.type_key               is 'activityType.typeKey';
-comment on column activities.start_time             is 'beginTimestamp, epoch ms -> UTC (startTimeGMT is the same instant as "YYYY-MM-DD HH:MM:SS")';
+comment on column activities.start_time             is 'beginTimestamp, epoch ms -> UTC (startTimeGMT is the same instant, "YYYY-MM-DD HH:MM:SS")';
 comment on column activities.start_time_local       is 'startTimeLocal, naive wall clock ("YYYY-MM-DD HH:MM:SS")';
 comment on column activities.duration_s             is 'duration (Garmin timer seconds; elapsedDuration is not stored)';
 comment on column activities.distance_m             is 'distance';
@@ -242,9 +254,9 @@ comment on column runs.avg_hr_bpm              is 'summaryDTO.averageHR';
 comment on column runs.max_hr_bpm              is 'summaryDTO.maxHR';
 comment on column runs.avg_speed_m_per_s       is 'summaryDTO.averageSpeed';
 comment on column runs.max_speed_m_per_s       is 'summaryDTO.maxSpeed';
-comment on column runs.avg_pace_s_per_km       is 'derived: 1000 / summaryDTO.averageSpeed; NULL when averageSpeed is 0/absent';
-comment on column runs.elev_gain_m             is 'summaryDTO.elevationGain -- UNCONFIRMED: the only detail sample is a treadmill run, which has no elevation field; falls back to the activity list row (see D1)';
-comment on column runs.avg_cadence_spm         is 'summaryDTO.averageRunCadence, steps/min';
+comment on column runs.avg_pace_s_per_km       is 'derived: 1000 / summaryDTO.averageSpeed; NULL when averageSpeed is 0 or absent';
+comment on column runs.elev_gain_m             is 'summaryDTO.elevationGain when present; otherwise elevationGain of the same activity_id in raw/activities/<YYYY-MM>.json (both are Garmin''s number; summaryDTO''s field name is UNCONFIRMED because the only detail sample is a treadmill run)';
+comment on column runs.avg_cadence_spm         is 'summaryDTO.averageRunCadence, steps/min (already spm in the API)';
 comment on column runs.max_cadence_spm         is 'summaryDTO.maxRunCadence, steps/min';
 comment on column runs.stride_length_cm        is 'summaryDTO.strideLength, cm (79.87 cm == 0.7987 m in splitSummaries[].avgStepLength)';
 comment on column runs.ground_contact_time_ms  is 'summaryDTO.groundContactTime, ms';
@@ -269,8 +281,8 @@ create table run_laps (
     avg_speed_m_per_s double precision,
     max_speed_m_per_s double precision,
     avg_pace_s_per_km double precision,
-    avg_cadence_rpm   smallint,
-    max_cadence_rpm   smallint,
+    avg_cadence_spm   smallint,
+    max_cadence_spm   smallint,
     avg_power_w       double precision,
     max_power_w       double precision,
     total_ascent_m    smallint,
@@ -294,8 +306,8 @@ comment on column run_laps.max_hr_bpm        is 'FIT max_heart_rate';
 comment on column run_laps.avg_speed_m_per_s is 'FIT enhanced_avg_speed else avg_speed (scale 1000)';
 comment on column run_laps.max_speed_m_per_s is 'FIT enhanced_max_speed else max_speed (scale 1000)';
 comment on column run_laps.avg_pace_s_per_km is 'derived: 1000 / avg_speed_m_per_s';
-comment on column run_laps.avg_cadence_rpm   is 'FIT avg_cadence -- *per leg* rpm as recorded; steps/min = 2 x this (see D2)';
-comment on column run_laps.max_cadence_rpm   is 'FIT max_cadence, per-leg rpm (see D2)';
+comment on column run_laps.avg_cadence_spm   is 'FIT avg_cadence is per-leg rpm; converted x2 to steps/min, which is what the API and every other cadence column use';
+comment on column run_laps.max_cadence_spm   is 'FIT max_cadence, converted x2 (per-leg rpm -> steps/min)';
 comment on column run_laps.avg_power_w       is 'FIT avg_power, W';
 comment on column run_laps.max_power_w       is 'FIT max_power, W';
 comment on column run_laps.total_ascent_m    is 'FIT total_ascent, m; NULL when the FIT marks it invalid (treadmill)';
@@ -307,7 +319,7 @@ create table run_samples (
     t_s           integer  not null,
     hr_bpm        smallint,
     speed_m_per_s double precision,
-    cadence_rpm   smallint,
+    cadence_spm   smallint,
     distance_m    double precision,
     power_w       smallint,
     altitude_m    double precision,
@@ -324,7 +336,7 @@ comment on table run_samples is
 comment on column run_samples.t_s           is 'record timestamp - session start_time, seconds; always a multiple of 5';
 comment on column run_samples.hr_bpm        is 'FIT heart_rate';
 comment on column run_samples.speed_m_per_s is 'FIT enhanced_speed else speed (scale 1000)';
-comment on column run_samples.cadence_rpm   is 'FIT cadence -- *per leg* rpm as recorded; steps/min = 2 x this (see D2)';
+comment on column run_samples.cadence_spm   is 'FIT cadence is per-leg rpm; stored as 2 x (cadence + fractional_cadence) = steps/min, consistent with runs.avg_cadence_spm';
 comment on column run_samples.distance_m    is 'FIT distance (scale 100)';
 comment on column run_samples.power_w       is 'FIT power (running power estimate), W';
 comment on column run_samples.altitude_m    is 'FIT enhanced_altitude else altitude (scale 5, offset -500); UNCONFIRMED: the only FIT sample is a treadmill run, which records no altitude';
@@ -349,6 +361,11 @@ No secret in this file. `migrate` applies the password from `GRAFANA_RO_PASSWORD
 
 ```sql
 -- 002_grafana_ro.sql -- read-only role for Grafana on .244.
+--
+-- No password here on purpose: `python -m collector migrate` sets it from
+-- GRAFANA_RO_PASSWORD after this file has been applied, so the secret never
+-- lives in a SQL file, in this repository, or in a log line.
+
 do $$
 begin
     if not exists (select 1 from pg_roles where rolname = 'grafana_ro') then
@@ -366,8 +383,10 @@ $$;
 grant usage on schema public to grafana_ro;
 grant select on all tables in schema public to grafana_ro;
 
--- Tables/views created later (Phase 4 views included: ON TABLES covers views).
--- No `for role`: applies to the role running migrate, which is the owner (garmin).
+-- Tables and views created later (Phase 4's views included: ON TABLES covers
+-- views) are readable by grafana_ro without another migration.
+-- No `for role` clause: this applies to the role running migrate, which is the
+-- owner (garmin) that will also create the tables.
 alter default privileges in schema public grant select on tables to grafana_ro;
 ```
 
@@ -503,7 +522,7 @@ Source: `raw/activity/<id>.json` → `summaryDTO` (plus `activityTypeDTO`).
 | `avg_speed_m_per_s` | `summaryDTO.averageSpeed` | `1.934` |
 | `max_speed_m_per_s` | `summaryDTO.maxSpeed` | `2.277` |
 | `avg_pace_s_per_km` | derived `1000 / averageSpeed` | `517.06` |
-| `elev_gain_m` | `summaryDTO.elevationGain` — **UNCONFIRMED** | key absent (the only detail sample is a treadmill run). Outdoor list rows do carry `elevationGain` → decision **D1** |
+| `elev_gain_m` | `summaryDTO.elevationGain` — **UNCONFIRMED** — else `activities`' `elevationGain` | key absent in the detail sample (a treadmill run). Outdoor list rows do carry `elevationGain`, which is the fallback (§9 D1); `source_file` lists both files |
 | `avg_cadence_spm` | `summaryDTO.averageRunCadence` | `142.578125` |
 | `max_cadence_spm` | `summaryDTO.maxRunCadence` | `161.0` |
 | `stride_length_cm` | `summaryDTO.strideLength` | `79.87`; `splitSummaries[].avgStepLength` `0.7987` m confirms the unit is cm |
@@ -536,8 +555,8 @@ and units were verified by decoding the binary.
 | `avg_speed_m_per_s` | `enhanced_avg_speed` (#110, /1000), else `avg_speed` (#13, /1000) | `1.879` (1609.34 m ÷ 856.631 s = 1.879 ✔) |
 | `max_speed_m_per_s` | `enhanced_max_speed` (#111, /1000), else `max_speed` (#14) | `2.277` (= `summaryDTO.maxSpeed` ✔) |
 | `avg_pace_s_per_km` | derived `1000 / avg_speed` | `532.2` |
-| `avg_cadence_rpm` | `avg_cadence` (#17) | `71` (per leg) — **D2** |
-| `max_cadence_rpm` | `max_cadence` (#18) | `80` |
+| `avg_cadence_spm` | `avg_cadence` (#17) | `71` per leg -> stored as **142** spm (x2) |
+| `max_cadence_spm` | `max_cadence` (#18) | `80` per leg -> stored as **160** spm |
 | `avg_power_w` | `avg_power` (#19) | `250` / `240` |
 | `max_power_w` | `max_power` (#20) | `310` / `308` |
 | `total_ascent_m` | `total_ascent` (#21) | invalid (`0xFFFF`) → NULL (treadmill) |
@@ -556,7 +575,7 @@ Source: FIT `record` messages, downsampled to one row per 5 s. In the sample: 12
 | `t_s` | `timestamp` (#253) − session `start_time` | `0`, `5`, … `1295` |
 | `hr_bpm` | `heart_rate` (#3) | `123` at t=0, `153` at t=600 |
 | `speed_m_per_s` | `enhanced_speed` (#73, /1000), else `speed` (#6, /1000) | `2.053` at t=300, `2.230` at t=600 |
-| `cadence_rpm` | `cadence` (#4) | `76` at t=300, `79` at t=600 (per leg) — **D2** |
+| `cadence_spm` | `cadence` (#4) + `fractional_cadence` (#53) | `76`/`79` per leg -> **152**/**158** spm; the half-step in `fractional_cadence` is added before doubling |
 | `distance_m` | `distance` (#5, /100) | `462.88` at t=300; last record `241228` → `2412.28` m, matching `splitSummaries[].distance` ✔ |
 | `power_w` | `power` (#7) | `278` at t=300 |
 | `altitude_m` | `enhanced_altitude` (#78, /5 − 500), else `altitude` (#2) | **UNCONFIRMED** — neither field is present anywhere in the sample (a treadmill records no altitude); the column is kept and stays NULL indoors |
@@ -573,14 +592,17 @@ brief calls lat/lon optional), `temperature` (#13 — absent), `stance_time`/`st
 # Phase 2: collector + Postgres. Grafana lives on .244 and reads the DB over the LAN.
 services:
   db:
-    image: postgres:16.4          # pinned minor; bump deliberately
+    # Major tag on purpose: 16.x minor releases are bugfix/security only, and a
+    # pinned patch would silently miss them. Every major version is deliberate.
+    image: postgres:16
     restart: unless-stopped
     environment:
       POSTGRES_DB: garmin
       POSTGRES_USER: garmin
       POSTGRES_PASSWORD: ${PG_PASSWORD:?PG_PASSWORD is not set in .env}
-    # LAN interface only -- never 0.0.0.0. Grafana on .244 connects to this.
-    # `docker compose up` fails on any host that does not own 192.168.0.227.
+    # LAN interface only -- never 0.0.0.0. Grafana on .244 connects to this, and
+    # 5432 must not be reachable from anywhere else. `docker compose up` fails on
+    # a host that does not own 192.168.0.227, which is the point.
     ports:
       - "192.168.0.227:5432:5432"
     volumes:
@@ -612,7 +634,8 @@ services:
       TOKEN_CACHE_FILE: /data/token.json
       # Decides what "today" means for --until and the REFRESH_DAYS window.
       TZ: ${TZ:-America/Los_Angeles}
-      # Postgres (psycopg reads PG* itself; listed explicitly so it is obvious).
+      # Postgres. psycopg reads these PG* names itself; they are spelled out so
+      # `migrate` can report its target and a typo fails with a clear message.
       PGHOST: db
       PGPORT: "5432"
       PGDATABASE: garmin
@@ -670,6 +693,25 @@ Order of work (one transaction per source file; a file that cannot be parsed is 
    → `wellness_daily` (one row per date, merged from the three files of the same month, in one
    transaction).
 
+Two rules keep a month consistent (both covered by `tests/test_normalize.py`):
+
+* **wellness is a month-at-a-time rebuild.** The three month files of a month
+  form one unit: if any of them changed, all three are re-read, so a single
+  changed file can never NULL the columns another, unchanged file supplied. If
+  one of them cannot be read, the month is skipped and counted as failed
+  instead of being written half-empty.
+* **a per-day sleep file owns its date.** When a `sleep_summaries/` month is
+  re-read, entries for dates that have `raw/sleep/<date>.json` are dropped, so
+  the summaries can never overwrite the per-day record.
+* **a re-read source is authoritative for the rows it owns.** A re-read FIT
+  prunes the tail of its previous `run_laps`/`run_samples` (`lap_no > n`,
+  `t_s > last mark`) in the same transaction, and a detail that is no longer a
+  run removes its `runs` row — never under `--since`, where the row may have
+  been filtered out on purpose, and only when the document says it is not a run
+  (an unidentifiable payload raises `ParseError` and counts as failed instead of
+  deleting anything). A wellness month file that is *absent* leaves its columns
+  NULL and logs a warning naming it.
+
 Upsert shape (thin, generated from the column list):
 
 ```sql
@@ -693,6 +735,8 @@ true: an unchanged row keeps its `loaded_at`.
 * **stdout:** exactly one line, `normalized: files=N rows=M failed=K`, where `rows` counts rows
   parsed and upserted (deterministic across runs). Each file's INFO line carries `changed=N` (rows
   actually inserted/updated), so "nothing new" is visible in the log. Exit 1 if `failed>0`, else 0.
+* **a failed run does not advance the watermark**, so the next run retries the files that failed;
+  re-reading the rest costs nothing (the upserts are idempotent).
 * A DB-level error (connection refused, SQL error) is fatal: one logged line, exit 1.
 
 Design constraint honoured: all parsing lives in `collector/parse.py` as pure functions
@@ -773,8 +817,10 @@ ls -1t backups/garmin-*.dump | tail -n +4 | while read -r old; do rm -f -- "$old
 
 `docs/PHASE2_VERIFY.md` — the command list (db up, port check, `migrate` twice, `normalize --all`
 twice, the three `psql` spot checks, `grafana_ro` read/must-fail-delete from `.244`, the backup
-script) each with its expected output, plus §6's comparison snippet and a
-`fitdecode`-is-installed note (the FIT tests skip without it).
+script) each with its expected output, §6's comparison snippet, and the test suite run **twice**:
+offline (`python3 -m unittest` — the FIT tests skip) and inside the image
+(`docker compose run --rm -v "$PWD/tests:/app/tests:ro" --entrypoint python collector -m unittest`),
+where `fitdecode` exists and **no test may skip**.
 
 `PLAN.md` — Phase 2 rewritten to what was built, and a `## Decisions` entry recording: migrations
 recorded in `schema_migrations`; `runs` has no foreign key to `activities`; `aerobic_te` is
@@ -785,31 +831,28 @@ only; backup retention 3.
 
 ---
 
-## 9. Open questions (need your call before I edit)
+## 9. Answers (approved 2026-11-23)
 
-* **D1 — `runs.elev_gain_m`.** `summaryDTO` has no elevation field in the only detail sample.
-  (a) *Recommended:* `summaryDTO.elevationGain` if present, else the same activity's
-  `elevationGain` from `raw/activities/<YYYY-MM>.json` — both are Garmin's number for the same run;
-  costs one read of the activities month files per run; `source_file` lists both paths.
-  (b) `summaryDTO` only → the column stays NULL for every run for now, and Phase 4 joins
-  `activities.elevation_gain_m`.
-* **D2 — cadence units.** FIT gives per-leg rpm (71), `summaryDTO` gives steps/min (142.58).
-  (a) *Recommended:* store the FIT value raw as `*_rpm` and document `steps/min = 2 × rpm`.
-  (b) Double it and name the columns `*_spm`, so every cadence in the DB is steps/min.
-  Only the column names and one expression in the FIT mapper change.
-* **D3 — `training_effect` vs `aerobic_te`.** `PLAN.md` lists both, but `summaryDTO` carries one
-  aerobic number (`trainingEffect`, label `AEROBIC_BASE`; the list row calls it
-  `aerobicTrainingEffect`). Proposal: one `aerobic_te` column + `training_effect_label`, no
-  duplicated value. OK?
-* **D4 — `docs/API_NOTES.md`.** It says stress `values` is a flat per-day array and that the daily
-  summaries' resting-HR field name is unconfirmed; both are now confirmed otherwise (object with
-  `overallStressLevel`; `data[].heartRate.restingValue`). Correct that file in this phase, or leave
-  it for later?
-* **D5 — pins.** `postgres:16.4`, `psycopg[binary]==3.2.3`, `fitdecode==0.10.0` are the newest
-  versions I can vouch for without network access. `docker compose build` is verification step 1
-  and fails loudly if a tag or version does not exist. Different pins?
+| # | Question | Answer |
+|---|---|---|
+| D1 | `runs.elev_gain_m` source | **summaryDTO, else the activity-list row.** `summaryDTO.elevationGain` when present, otherwise the same activity's `elevationGain` from `raw/activities/<YYYY-MM>.json`; `source_file` lists both files. The activity-list index is rebuilt from **every** month file on each run, so an incremental run cannot NULL a value it did not re-read. |
+| D2 | cadence units | **Steps/min everywhere.** FIT per-leg rpm is stored as `2 x (cadence + fractional_cadence)`; columns are `avg_cadence_spm`, `max_cadence_spm`, `cadence_spm`. `runs.*_cadence_spm` comes from the API, which is already spm. |
+| D3 | `training_effect` vs `aerobic_te` | One `aerobic_te` column (= `summaryDTO.trainingEffect`) plus `training_effect_label`; the same number is not stored twice. |
+| D4 | `docs/API_NOTES.md` | Corrected in this phase: the stress `values` object with `overallStressLevel`, `data[].heartRate.restingValue`, the HRV wrapper object, the sleep-summary field parity, and a new "Confirmed in Phase 2" section with the FIT field numbers. |
+| D5 | pins | `psycopg[binary]==3.3.9`, `fitdecode==0.11.0`, image `postgres:16` (major only — minors are bugfix/security). |
 
----
+Two correctness fixes requested at approval, both implemented and tested:
+
+1. **wellness is rebuilt per month** — any change among `daily_summaries` /
+   `body_battery` / `stress` for a month re-reads all three files of that month.
+   Test: `test_only_stress_changed_keeps_resting_hr_and_body_battery`.
+2. **per-day sleep wins** — re-reading a `sleep_summaries/` month never overwrites
+   a date that has `raw/sleep/<date>.json`.
+   Test: `test_re_reading_the_summaries_does_not_overwrite_a_per_day_file`.
+
+Verification addition: the suite is also run **inside the image**, where
+`fitdecode` exists and the FIT tests must run rather than skip
+(`docs/PHASE2_VERIFY.md` §11).
 
 ## 10. What I cannot verify
 
