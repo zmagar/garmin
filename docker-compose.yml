@@ -13,7 +13,7 @@ services:
     # 5432 must not be reachable from anywhere else. `docker compose up` fails on
     # a host that does not own 192.168.0.227, which is the point.
     ports:
-      - "192.168.0.227:5432:5432"
+      - "192.168.0.227:5433:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
