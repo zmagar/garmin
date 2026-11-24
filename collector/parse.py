@@ -143,7 +143,13 @@ def iso_date(value: Any) -> date | None:
 
 
 def fit_epoch(value: Any) -> datetime | None:
-    """Convert FIT epoch seconds to an aware UTC datetime."""
+    """Convert a FIT timestamp to an aware UTC datetime.
+
+    ``fitdecode`` already turns real FIT ``date_time`` values into datetimes;
+    only values below 0x10000000 (relative times, rare) arrive as seconds.
+    """
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
     number = _number(value)
     if number is None:
         return None
@@ -688,8 +694,9 @@ def _lap_row(
     """One ``run_laps`` row from a FIT ``lap`` message."""
     avg_speed = _float(_first(fields.get("enhanced_avg_speed"), fields.get("avg_speed")))
     max_speed = _float(_first(fields.get("enhanced_max_speed"), fields.get("max_speed")))
-    cadence = _float(fields.get("avg_cadence"))
-    max_cadence = _float(fields.get("max_cadence"))
+    # In a running lap fitdecode resolves these FIT sub-fields to *_running_cadence.
+    cadence = _float(_first(fields.get("avg_running_cadence"), fields.get("avg_cadence")))
+    max_cadence = _float(_first(fields.get("max_running_cadence"), fields.get("max_cadence")))
     return {
         "activity_id": activity_id,
         "lap_no": lap_no,

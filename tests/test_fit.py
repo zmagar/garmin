@@ -27,9 +27,10 @@ UINT8, UINT16, UINT32 = 0x02, 0x84, 0x86
 #: FIT epoch, duplicated here so the test does not lean on the code it tests.
 FIT_EPOCH = datetime(1989, 12, 31, tzinfo=timezone.utc)
 
-#: An invented activity start, ten minutes past the FIT epoch.
-START = FIT_EPOCH.replace(minute=10)
-START_SECONDS = 600
+#: An invented activity start. Real-sized on purpose: fitdecode only turns
+#: timestamps >= 0x10000000 into datetimes, which is what real watch files hold.
+START = datetime(2026, 11, 9, 0, 37, 30, tzinfo=timezone.utc)
+START_SECONDS = int((START - FIT_EPOCH).total_seconds())  # a real-sized timestamp
 
 #: The FIT "invalid" sentinel for a uint16 field.
 INVALID_UINT16 = 0xFFFF
@@ -111,6 +112,7 @@ def synthetic_fit(*, with_session: bool = True, records: int = 13) -> bytes:
             (20, 2, UINT16),
             (21, 2, UINT16),
             (22, 2, UINT16),
+            (25, 1, 0x00),  # sport (enum): 1 = running -> *_running_cadence sub-fields
         ],
     )
     fit.add(
@@ -130,6 +132,7 @@ def synthetic_fit(*, with_session: bool = True, records: int = 13) -> bytes:
         350,  # max_power
         INVALID_UINT16,  # total_ascent, "invalid" -> NULL
         INVALID_UINT16,  # total_descent, "invalid" -> NULL
+        1,  # sport: running
     )
 
     fit.define(
