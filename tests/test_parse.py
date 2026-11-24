@@ -386,7 +386,7 @@ class DownsampleTests(unittest.TestCase):
 
 
 class FitScaleTests(unittest.TestCase):
-    """The value cooker handles both a cooked and a raw field, without guessing."""
+    """FIT values are taken exactly as fitdecode reports them; nothing is re-scaled."""
 
     class FieldDef:
         def __init__(self, scale=None, offset=None):
@@ -403,13 +403,17 @@ class FitScaleTests(unittest.TestCase):
         field = self.Field(2.5, 2500, scale=1000)
         self.assertEqual(parse._field_value(field, "enhanced_speed"), 2.5)
 
-    def test_a_raw_value_is_cooked_with_the_profile_scale(self):
-        field = self.Field(2500, 2500, scale=1000)
-        self.assertEqual(parse._field_value(field, "enhanced_speed"), 2.5)
+    def test_an_expanded_component_is_not_scaled_twice(self):
+        # fitdecode expands avg_speed into enhanced_avg_speed and reports the
+        # already-scaled number as both value and raw_value. Cooking it again
+        # here once turned 2.0 m/s into 0.002 m/s.
+        field = self.Field(2.0, 2.0, scale=1000)
+        self.assertEqual(parse._field_value(field, "enhanced_avg_speed"), 2.0)
 
-    def test_the_altitude_offset_is_applied_when_needed(self):
-        field = self.Field(5000, 5000, scale=5, offset=500)
-        self.assertEqual(parse._field_value(field, "enhanced_altitude"), 1500.0)
+    def test_altitude_is_passed_through_as_fitdecode_reports_it(self):
+        # fitdecode applies altitude's scale 5 / offset 500 itself (raw 5000 -> 500 m).
+        field = self.Field(500.0, 5000, scale=5, offset=500)
+        self.assertEqual(parse._field_value(field, "enhanced_altitude"), 500.0)
 
     def test_a_missing_value_stays_none(self):
         self.assertIsNone(parse._field_value(self.Field(None, None), "heart_rate"))

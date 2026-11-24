@@ -85,7 +85,9 @@ class FakePsycopg(ModuleType):
     class Error(Exception):
         pass
 
-    ClientCursor = object
+    @staticmethod
+    def ClientCursor(conn):  # psycopg 3: ClientCursor(conn), not conn.cursor(cursor_factory=...)
+        return conn.cursor()
 
     def __init__(self) -> None:
         super().__init__("psycopg")

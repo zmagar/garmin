@@ -54,7 +54,7 @@ class FitBuilder:
 
     def define(self, local: int, global_num: int, fields: list[tuple[int, int, int]]) -> None:
         self._definitions[local] = fields
-        header = bytes([0x40 | local, 0])  # definition message, little endian
+        header = bytes([0x40 | local, 0, 0])  # definition header, reserved, architecture=0 (little endian)
         body = struct.pack("<H", global_num) + bytes([len(fields)])
         for number, size, base_type in fields:
             body += bytes([number, size, base_type])
@@ -154,7 +154,7 @@ def synthetic_fit(*, with_session: bool = True, records: int = 13) -> bytes:
             second * 250,  # distance (cm) -> 2.5 m/s
             200 + second,  # power
             2500,  # enhanced_speed -> 2.5 m/s
-            1 if second == 10 else 0,  # fractional_cadence
+            64 if second == 10 else 0,  # fractional_cadence: raw 64 / 128 = half a step
         )
     return fit.build()
 
@@ -210,11 +210,9 @@ class FitParsingTests(unittest.TestCase):
     def test_cadence_is_steps_per_minute(self):
         _laps, samples = self.parse()
         self.assertEqual(samples[0]["cadence_spm"], 160)  # fractional_cadence 0
-        # The record at 10 s carries fractional_cadence. FIT records it per leg
-        # and in half-steps, so the cooked value is 0.5 rpm and the row is 161 spm
-        # (162 if a reader ever reports it unscaled) -- either way it is steps/min,
-        # never the raw per-leg 80.
-        self.assertIn(samples[2]["cadence_spm"], (161, 162))
+        # The record at 10 s carries fractional_cadence raw 64; its FIT scale is
+        # 128, so it is 0.5 rpm per leg and the row is 2 * (80 + 0.5) = 161 spm.
+        self.assertEqual(samples[2]["cadence_spm"], 161)
 
     def test_without_a_session_the_first_record_starts_the_clock(self):
         _laps, samples = self.parse(with_session=False)

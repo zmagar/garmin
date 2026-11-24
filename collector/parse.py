@@ -520,25 +520,6 @@ def run_row(
 # FIT -- lap and record messages
 # --------------------------------------------------------------------------
 
-#: FIT scale factors, so a value can be cooked here when the reader hands back
-#: the raw integer (``fitdecode`` exposes both; see :func:`_field_value`).
-_FIT_SCALES: Mapping[str, tuple[float, float]] = {
-    "total_distance": (100.0, 0.0),
-    "total_elapsed_time": (1000.0, 0.0),
-    "total_timer_time": (1000.0, 0.0),
-    "avg_speed": (1000.0, 0.0),
-    "max_speed": (1000.0, 0.0),
-    "enhanced_avg_speed": (1000.0, 0.0),
-    "enhanced_max_speed": (1000.0, 0.0),
-    "distance": (100.0, 0.0),
-    "speed": (1000.0, 0.0),
-    "enhanced_speed": (1000.0, 0.0),
-    "altitude": (5.0, 500.0),
-    "enhanced_altitude": (5.0, 500.0),
-    "fractional_cadence": (2.0, 0.0),
-}
-
-
 def _load_fitdecode() -> Any:
     """Import ``fitdecode`` on demand, so JSON parsing works without it installed."""
     try:
@@ -552,29 +533,14 @@ def _load_fitdecode() -> Any:
 
 
 def _field_value(field: Any, name: str) -> Any:
-    """Return one FIT field value, cooked with its scale/offset.
+    """Return one FIT field value exactly as ``fitdecode`` reports it.
 
-    ``fitdecode`` normally reports the cooked value; some field types come back
-    raw. The two cases are told apart without guessing: a raw value of a scaled
-    field can only equal its cooked value when the scale is 1, so applying the
-    scale when ``value == raw_value`` is safe either way.
+    ``fitdecode`` applies each field's profile scale and offset itself, including
+    for component-expanded fields such as ``enhanced_avg_speed`` (whose
+    ``raw_value`` is already the scaled number). Re-applying a scale here would
+    divide those values a second time, so nothing is cooked in this module.
     """
-    value = getattr(field, "value", None)
-    if value is None:
-        return None
-    raw = getattr(field, "raw_value", None)
-    definition = getattr(field, "field_def", None)
-    scale = getattr(definition, "scale", None)
-    offset = getattr(definition, "offset", None)
-    known = _FIT_SCALES.get(name)
-    if not isinstance(scale, (int, float)) or not scale:
-        scale = known[0] if known else 1.0
-    if not isinstance(offset, (int, float)):
-        offset = known[1] if known else 0.0
-    if raw is not None and value == raw and (scale != 1.0 or offset):
-        # The reader handed back the raw integer; cook it here.
-        return value / scale + offset
-    return value
+    return getattr(field, "value", None)
 
 
 def fit_frames(data: bytes) -> Iterator[tuple[str, dict[str, Any]]]:
@@ -722,8 +688,8 @@ def _lap_row(
     """One ``run_laps`` row from a FIT ``lap`` message."""
     avg_speed = _float(_first(fields.get("enhanced_avg_speed"), fields.get("avg_speed")))
     max_speed = _float(_first(fields.get("enhanced_max_speed"), fields.get("max_speed")))
-    cadence = _float(fields.get("cadence")) or None
-    max_cadence = _float(fields.get("max_cadence")) or None
+    cadence = _float(fields.get("avg_cadence"))
+    max_cadence = _float(fields.get("max_cadence"))
     return {
         "activity_id": activity_id,
         "lap_no": lap_no,

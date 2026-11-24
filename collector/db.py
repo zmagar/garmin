@@ -149,7 +149,7 @@ def migrate(
                 with conn.transaction():
                     # ClientCursor speaks the simple protocol, which is what lets
                     # one file hold several statements and dollar-quoted blocks.
-                    with conn.cursor(cursor_factory=psycopg.ClientCursor) as cur:
+                    with psycopg.ClientCursor(conn) as cur:
                         cur.execute(text)
                     conn.execute(
                         "insert into schema_migrations (version) values (%s)", (version,)
