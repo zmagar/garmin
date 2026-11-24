@@ -1,3 +1,8 @@
 # Garmin's official Personal API client. It pulls in `requests` (requests<3,>=2.31)
-# as its own dependency; Phase 1 needs nothing else beyond the standard library.
+# as its own dependency.
 garmin-connect-personal-api-python==1.1.0
+
+# Phase 2: Postgres access and FIT decoding. Exact pins; nothing else is added
+# without asking.
+psycopg[binary]==3.3.9
+fitdecode==0.11.0

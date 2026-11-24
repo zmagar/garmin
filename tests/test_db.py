@@ -1,0 +1,417 @@
+"""Checks for the SQL the database layer builds, without Postgres.
+
+`psycopg` is not installed in the offline test environment, so this module
+provides a small stand-in for ``psycopg.sql`` (composables that render to text)
+and a fake connection that records what would be executed. That is enough to pin
+the parts that a typo would silently break: the shape of the upsert statement,
+the order of the bind parameters, the chunking, the pruning conditions, and the
+migration bookkeeping.
+
+For the same reason, the ``normalize`` command's watermark rule is exercised
+here with the driver calls mocked out.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from types import ModuleType
+from unittest import mock
+
+from collector import db
+from collector.normalize import TABLES, RunStats
+from tests.support import QuietLogs
+
+
+# --------------------------------------------------------------------------
+# a stand-in for psycopg.sql + psycopg
+# --------------------------------------------------------------------------
+
+
+class _Composable:
+    def as_string(self) -> str:  # pragma: no cover - overridden
+        raise NotImplementedError
+
+    def __add__(self, other: object) -> "_Sql":
+        return _Sql(self.as_string() + _render(other))
+
+    def __radd__(self, other: object) -> "_Sql":
+        return _Sql(_render(other) + self.as_string())
+
+
+class _Sql(_Composable):
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+    def as_string(self) -> str:
+        return self.text
+
+    def join(self, parts) -> "_Sql":
+        return _Sql(self.text.join(_render(part) for part in parts))
+
+    def format(self, *args: object, **kwargs: object) -> "_Sql":
+        text = self.text
+        for value in args:
+            text = text.replace("{}", _render(value), 1)
+        for name, value in kwargs.items():
+            text = text.replace("{" + name + "}", _render(value), 1)
+        return _Sql(text)
+
+
+class _Identifier(_Composable):
+    def __init__(self, name: str) -> None:
+        self.name = str(name)
+
+    def as_string(self) -> str:
+        return f'"{self.name}"'
+
+
+class _Placeholder(_Composable):
+    def as_string(self) -> str:
+        return "%s"
+
+
+def _render(value: object) -> str:
+    return value.as_string() if isinstance(value, _Composable) else str(value)
+
+
+class FakePsycopg(ModuleType):
+    """Just enough of ``psycopg`` for ``collector.db``."""
+
+    class Error(Exception):
+        pass
+
+    @staticmethod
+    def ClientCursor(conn):  # psycopg 3: ClientCursor(conn), not conn.cursor(cursor_factory=...)
+        return conn.cursor()
+
+    def __init__(self) -> None:
+        super().__init__("psycopg")
+        self.sql = ModuleType("psycopg.sql")
+        self.sql.SQL = _Sql
+        self.sql.Identifier = _Identifier
+        self.sql.Placeholder = _Placeholder
+        self.sql.Literal = lambda value: _Sql("'<literal>'")  # noqa: E731
+
+
+class FakeCursor:
+    def __init__(self, conn: "FakeConnection") -> None:
+        self._conn = conn
+        self.rowcount = -1
+
+    def __enter__(self) -> "FakeCursor":
+        return self
+
+    def __exit__(self, *exc: object) -> bool:
+        return False
+
+    def execute(self, query: object, params: object = None) -> None:
+        text = query.as_string() if hasattr(query, "as_string") else str(query)
+        self._conn.executed.append((text, params))
+        self._conn.statements.append(text)
+        self.rowcount = self._conn.rowcounts.pop(0) if self._conn.rowcounts else 0
+
+    def fetchall(self):
+        return self._conn.fetchall.pop(0) if self._conn.fetchall else []
+
+    def fetchone(self):
+        return self._conn.fetchone.pop(0) if self._conn.fetchone else None
+
+
+class FakeConnection:
+    """Records statements; returns queued fetch results and rowcounts."""
+
+    def __init__(self, **kwargs: object) -> None:
+        self.executed: list[tuple[str, object]] = []
+        self.statements: list[str] = []
+        self.rowcounts: list[int] = []
+        self.fetchall: list[list] = []
+        self.fetchone: list = []
+        self.transactions = 0
+        self.commits = 0
+        self.kwargs = kwargs
+
+    # -- context manager (``with db.connect(...) as conn``) -----------------
+    def __enter__(self) -> "FakeConnection":
+        return self
+
+    def __exit__(self, *exc: object) -> bool:
+        return False
+
+    def cursor(self, *args: object, **kwargs: object) -> FakeCursor:
+        return FakeCursor(self)
+
+    @contextlib.contextmanager
+    def transaction(self):
+        self.transactions += 1
+        yield
+
+    def execute(self, query: object, params: object = None) -> FakeCursor:
+        cursor = FakeCursor(self)
+        cursor.execute(query, params)
+        return cursor
+
+    def commit(self) -> None:
+        self.commits += 1
+
+
+class DbTestCase(QuietLogs):
+    def setUp(self) -> None:
+        super().setUp()
+        self.psycopg = FakePsycopg()
+        patches = [
+            mock.patch.object(db, "_psycopg", return_value=self.psycopg),
+            mock.patch.dict("sys.modules", {"psycopg": self.psycopg}),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.conn = FakeConnection()
+
+
+# --------------------------------------------------------------------------
+# the upsert statement
+# --------------------------------------------------------------------------
+
+
+class UpsertSqlTests(DbTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.sink = db.DbSink(self.conn)
+        self.columns, self.key = TABLES["run_samples"]
+
+    def rows(self, count: int) -> list[dict]:
+        return [
+            {column: (index if column != "source_file" else f"s/{index}") for column in self.columns}
+            | {"t_s": index * 5}
+            for index in range(count)
+        ]
+
+    def test_one_statement_per_chunk_with_the_expected_value_groups(self):
+        stats = self.sink.upsert("run_samples", self.columns, self.key, self.rows(1201))
+        self.assertEqual(len(self.conn.statements), 3)
+        groups = [statement.count("), (") + 1 for statement in self.conn.statements]
+        self.assertEqual(groups, [500, 500, 201])
+        self.assertEqual(stats, 0)  # rowcount default in the fake
+
+    def test_parameters_follow_the_column_order_of_every_row(self):
+        rows = self.rows(2)
+        self.sink.upsert("run_samples", self.columns, self.key, rows)
+        params = self.conn.executed[0][1]
+        expected = [row[column] for row in rows for column in self.columns]
+        self.assertEqual(list(params), expected)
+
+    def test_the_statement_upserts_on_the_natural_key(self):
+        self.sink.upsert("run_samples", self.columns, self.key, self.rows(1))
+        statement = self.conn.statements[0]
+        self.assertTrue(statement.startswith('insert into "run_samples" ('))
+        self.assertIn('on conflict ("activity_id", "t_s") do update set', statement)
+        self.assertNotIn('"activity_id" = excluded."activity_id"', statement)
+        self.assertNotIn('"t_s" = excluded."t_s"', statement)
+
+    def test_an_unchanged_row_is_left_alone(self):
+        self.sink.upsert("run_samples", self.columns, self.key, self.rows(1))
+        statement = self.conn.statements[0]
+        # The WHERE clause is what keeps loaded_at (and the rowcount) stable.
+        self.assertIn("is distinct from (excluded.", statement)
+        self.assertIn("loaded_at = now()", statement)
+        self.assertNotIn("loaded_at", statement.split("is distinct from")[1])
+
+    def test_a_chunk_stays_well_under_the_parameter_limit(self):
+        widest = max(len(columns) for columns, _key in TABLES.values())
+        self.assertLess(db.UPSERT_CHUNK_ROWS * widest, 65535)
+
+    def test_an_empty_row_list_executes_nothing(self):
+        self.assertEqual(self.sink.upsert("run_samples", self.columns, self.key, []), 0)
+        self.assertEqual(self.conn.statements, [])
+
+    def test_an_odd_identifier_is_refused(self):
+        with self.assertRaises(db.DbError):
+            self.sink.upsert("run_samples; drop table runs", self.columns, self.key, self.rows(1))
+
+
+class PruneTests(DbTestCase):
+    def test_a_bounded_delete_names_its_conditions(self):
+        removed = db.DbSink(self.conn).prune(
+            "run_samples", {"activity_id": 7}, ("t_s", 1295)
+        )
+        self.assertEqual(removed, 0)
+        statement, params = self.conn.executed[0]
+        self.assertEqual(
+            statement, 'delete from "run_samples" where "activity_id" = %s and "t_s" > %s'
+        )
+        self.assertEqual(params, (7, 1295))
+
+    def test_a_delete_without_a_bound_still_carries_its_where(self):
+        db.DbSink(self.conn).prune("runs", {"activity_id": 7}, None)
+        statement, params = self.conn.executed[0]
+        self.assertEqual(statement, 'delete from "runs" where "activity_id" = %s')
+        self.assertEqual(params, (7,))
+
+    def test_pruning_without_a_condition_is_refused(self):
+        with self.assertRaises(db.DbError):
+            db.DbSink(self.conn).prune("runs", {}, None)
+
+
+# --------------------------------------------------------------------------
+# migrations
+# --------------------------------------------------------------------------
+
+
+class MigrateTests(DbTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.folder = Path(self._tmp.name)
+        (self.folder / "001_a.sql").write_text("create table a (id int);\n")
+        (self.folder / "002_b.sql").write_text("create table b (id int);\n")
+
+    def test_pending_files_are_applied_in_order_each_in_one_transaction(self):
+        self.conn.fetchall = [[]]  # "no versions yet"
+        applied, skipped = db.migrate(self.conn, directory=self.folder)
+        self.assertEqual(applied, ["001_a", "002_b"])
+        self.assertEqual(skipped, [])
+        # One transaction for the bootstrap (schema_migrations + advisory lock)
+        # and one per file, so the DDL and its version row commit together.
+        self.assertEqual(self.conn.transactions, 3)
+        self.assertTrue(
+            any("create table a (id int)" in text for text in self.conn.statements)
+        )
+        self.assertIn(
+            ("insert into schema_migrations (version) values (%s)", ("001_a",)),
+            self.conn.executed,
+        )
+
+    def test_a_second_run_is_a_no_op(self):
+        self.conn.fetchall = [[]]
+        db.migrate(self.conn, directory=self.folder)
+        self.conn.executed.clear()
+        self.conn.statements.clear()
+        self.conn.fetchall = [[("001_a",), ("002_b",)]]
+        applied, skipped = db.migrate(self.conn, directory=self.folder)
+        self.assertEqual((applied, skipped), ([], ["001_a", "002_b"]))
+        self.assertFalse(
+            any("create table a (id int)" in text for text in self.conn.statements)
+        )
+
+    def test_a_failing_migration_names_its_file(self):
+        self.conn.fetchall = [[]]
+        conn = self.conn
+
+        class Exploding(FakeCursor):
+            def execute(self, query, params=None):
+                super().execute(query, params)
+                if "create table a" in str(query):
+                    raise self_psycopg.Error("boom")
+
+        self_psycopg = self.psycopg
+        conn.cursor = lambda *a, **k: Exploding(conn)
+        with self.assertRaises(db.DbError) as caught:
+            db.migrate(conn, directory=self.folder)
+        self.assertIn("001_a.sql", str(caught.exception))
+
+    def test_a_missing_migrations_directory_is_fatal(self):
+        with self.assertRaises(db.DbError):
+            db.migrate(self.conn, directory=self.folder / "nope")
+
+    def test_the_grafana_password_is_set_from_the_environment_only(self):
+        self.conn.fetchall = [[]]
+        self.conn.fetchone = [(1,)]  # the role exists
+        db.migrate(self.conn, directory=self.folder, grafana_ro_password="s3cret")
+        statement, _params = [
+            (text, params)
+            for text, params in self.conn.executed
+            if "alter role" in text
+        ][0]
+        self.assertIn("alter role grafana_ro with password", statement)
+        # The value is a client-side literal (the shim renders it as
+        # '<literal>'), never a bind parameter, and never a file.
+        self.assertIn("'<literal>'", statement)
+        self.assertFalse(
+            any("s3cret" in str(params) for _text, params in self.conn.executed)
+        )
+
+
+class NormalizeStateTests(DbTestCase):
+    def test_the_watermark_is_read_and_written(self):
+        self.conn.fetchone = [None]
+        self.assertIsNone(db.last_success_at(self.conn))
+        self.assertIn(
+            "select last_success_at from normalize_state where singleton",
+            self.conn.statements,
+        )
+
+        when = datetime(2026, 11, 23, 21, 0, tzinfo=timezone.utc)
+        db.set_last_success_at(self.conn, when)
+        statement, params = self.conn.executed[-1]
+        self.assertIn("insert into normalize_state", statement)
+        self.assertIn("on conflict (singleton) do update", statement)
+        self.assertEqual(params, (when,))
+
+    def test_now_comes_from_the_database(self):
+        stamp = datetime(2026, 11, 23, 21, 0, tzinfo=timezone.utc)
+        self.conn.fetchone = [(stamp,)]
+        self.assertEqual(db.now(self.conn), stamp)
+        self.assertEqual(self.conn.statements[0], "select now()")
+
+
+# --------------------------------------------------------------------------
+# the normalize command's watermark rule
+# --------------------------------------------------------------------------
+
+
+class NormalizeCommandTests(DbTestCase):
+    def run_command(self, stats: RunStats, *, argv: list[str] | None = None):
+        connection = self.conn
+        calls: dict[str, object] = {}
+
+        def fake_on_success(conn, when):
+            calls["set_last_success_at"] = when
+
+        def fake_run(**kwargs):
+            calls["run"] = kwargs
+            return stats
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(db, "connect", lambda settings: connection))
+            stack.enter_context(mock.patch.object(db, "now", lambda conn: "START"))
+            stack.enter_context(mock.patch.object(db, "last_success_at", lambda conn: "PREVIOUS"))
+            stack.enter_context(mock.patch.object(db, "set_last_success_at", fake_on_success))
+            stack.enter_context(mock.patch("collector.normalize.run", fake_run))
+            stdout = io.StringIO()
+            stack.enter_context(contextlib.redirect_stdout(stdout))
+            from collector.__main__ import main
+
+            code = main(argv or ["normalize"])
+        return code, stdout.getvalue(), calls
+
+    def test_a_clean_run_advances_the_watermark_to_the_start_time(self):
+        code, out, calls = self.run_command(RunStats(files=2, rows=3))
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip(), "normalized: files=2 rows=3 failed=0")
+        self.assertEqual(calls["set_last_success_at"], "START")
+        self.assertEqual(calls["run"]["watermark"], "PREVIOUS")
+
+    def test_a_run_with_failures_keeps_the_old_watermark(self):
+        code, out, calls = self.run_command(RunStats(files=2, rows=3, failed=1))
+        self.assertEqual(code, 1)
+        self.assertIn("failed=1", out)
+        self.assertNotIn("set_last_success_at", calls)
+
+    def test_all_and_since_ignore_the_watermark(self):
+        _code, _out, calls = self.run_command(RunStats(), argv=["normalize", "--all"])
+        self.assertIsNone(calls["run"]["watermark"])
+        self.assertTrue(calls["run"]["all_"])
+        _code, _out, calls = self.run_command(
+            RunStats(), argv=["normalize", "--since", "2026-11-01"]
+        )
+        self.assertIsNone(calls["run"]["watermark"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,8 +1,31 @@
-# Phase 1: collector only. Postgres/Grafana arrive in later phases.
+# Phase 2: collector + Postgres. Grafana lives on .244 and reads the DB over the LAN.
 services:
+  db:
+    # Major tag on purpose: 16.x minor releases are bugfix/security only, and a
+    # pinned patch would silently miss them. Every major version is deliberate.
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: garmin
+      POSTGRES_USER: garmin
+      POSTGRES_PASSWORD: ${PG_PASSWORD:?PG_PASSWORD is not set in .env}
+    # LAN interface only -- never 0.0.0.0. Grafana on .244 connects to this, and
+    # 5432 must not be reachable from anywhere else. `docker compose up` fails on
+    # a host that does not own 192.168.0.227, which is the point.
+    ports:
+      - "192.168.0.227:5433:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U garmin -d garmin"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
   collector:
     build: .
-    image: garmin-collector:phase1
+    image: garmin-collector:phase2
     working_dir: /app
     # Write raw/ and data/ as the host user so nothing ends up root-owned.
     user: "${UID:-1000}:${GID:-1000}"
@@ -20,7 +43,20 @@ services:
       TOKEN_CACHE_FILE: /data/token.json
       # Decides what "today" means for --until and the REFRESH_DAYS window.
       TZ: ${TZ:-America/Los_Angeles}
+      # Postgres. psycopg reads these PG* names itself; they are spelled out so
+      # `migrate` can report its target and a typo fails with a clear message.
+      PGHOST: db
+      PGPORT: "5432"
+      PGDATABASE: garmin
+      PGUSER: garmin
+      PGPASSWORD: ${PG_PASSWORD:?PG_PASSWORD is not set in .env}
     volumes:
       - ./data:/data
       - ./raw:/app/raw
+    depends_on:
+      db:
+        condition: service_healthy
     restart: "no"
+
+volumes:
+  pgdata:

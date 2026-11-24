@@ -1,6 +1,6 @@
 # Garmin Runs & Sleep — Build Plan for Coding Agents
 
-**Owner:** Alex · **Host:** `.227` (Debian VM, Docker) · **Status:** v3, 2026-11-10 — Phase 0 done
+**Owner:** Alex · **Host:** `.227` (Debian VM, Docker) · **Status:** v4, 2026-11-23 — Phases 0–2 built (Phase 2 not yet verified on `.227`)
 
 ## Goal
 
@@ -79,30 +79,67 @@ ls raw/fit | wc -l                # ≥ number of runs in those days
 docker compose logs collector | grep -iE 'apikey|bearer' && echo LEAK || echo ok
 ```
 
-## Phase 2 — Schema + normalize
+## Phase 2 — Schema + normalize (built)
 
-Tables (natural keys in brackets):
+Postgres 16 in its own container plus `collector migrate` / `collector normalize`.
+`raw/` stays the source of truth: the whole database can be rebuilt with
+`normalize --all`.
 
-| Table | Key | Main columns |
+- **Migrations:** `migrations/NNN_name.sql`, applied in order by
+  `python -m collector migrate`, recorded in `schema_migrations(version,
+  applied_at)`. One transaction per file (file + version row commit together), so
+  re-running is a no-op and a failure leaves nothing behind.
+- **Ownership:** DB and owner role are both `garmin`; the port is published on
+  `192.168.0.227:5432` only. Grafana on `.244` connects with the read-only
+  `grafana_ro` role (`CONNECT` + `USAGE` + `SELECT`, plus default privileges for
+  tables created later). Its password comes from `GRAFANA_RO_PASSWORD` at migrate
+  time and never appears in a SQL file.
+- **Tables** (natural keys in brackets), all with `source_file` (path relative to
+  `raw/`) and `loaded_at`:
+
+| Table | Key | Source |
 |---|---|---|
-| `runs` | `[activity_id]` | start_time, distance_m, duration_s, avg_hr, max_hr, avg_pace_s_per_km, elev_gain_m, avg_cadence, training_effect, type |
-| `run_laps` | `[activity_id, lap_no]` | distance_m, duration_s, avg_hr, avg_pace |
-| `run_samples` | `[activity_id, t_s]` | hr, speed, cadence, altitude (from FIT, downsampled to 5 s) |
-| `sleep_daily` | `[date]` | bedtime, wake_time, total_s, deep_s, light_s, rem_s, awake_s, awake_count, score, avg_sleep_hr, avg_sleep_stress, avg_respiration, avg_spo2 (single-day response is a flat object; see API_NOTES) |
-| `hrv_daily` | `[date]` | last_night_avg, weekly_avg, status (from `hrvSummary`) |
-| `wellness_daily` | `[date]` | resting_hr, body_battery_high/low, avg_stress |
+| `sleep_daily` | `[date]` | `raw/sleep/<date>.json`, falling back to the `raw/sleep_summaries/<YYYY-MM>.json` entry when the per-day file is absent |
+| `hrv_daily` | `[date]` | `raw/hrv_summaries/<YYYY-MM>.json` (`hrvSummaries[]`) |
+| `wellness_daily` | `[date]` | resting HR from `daily_summaries/`, Body Battery high/low from `body_battery/`, average stress from `stress/` |
+| `activities` | `[activity_id]` | every row of `raw/activities/<YYYY-MM>.json`, all types |
+| `runs` | `[activity_id]` | `raw/activity/<id>.json` → `summaryDTO` |
+| `run_laps` | `[activity_id, lap_no]` | FIT `lap` messages |
+| `run_samples` | `[activity_id, t_s]` | FIT `record` messages, one row per 5 s |
 
-- Only running activities go into `runs*`: any `typeKey` matching `running`. Add an `indoor` boolean (true for `treadmill_running`). Other activity types go into a lightweight `activities` table (id, type, start, duration, training load) so total load counts cross-training.
-- `runs` also stores `activity_training_load`, `aerobic_te`, `anaerobic_te`, `stride_length`, `ground_contact_time`, `vertical_oscillation`, `avg_power` (all in `summaryDTO`).
-- `collector/normalize.py` reads `raw/` and upserts. Can be re-run from scratch to rebuild the DB.
-- Migrations: plain numbered SQL files in `migrations/`, applied in order.
+- **`runs` columns:** start (UTC + naive local), duration, moving duration,
+  distance, avg/max HR, avg/max speed, avg pace (`1000 / speed`), elevation gain,
+  avg/max cadence (spm), stride length (cm), ground contact (ms), vertical
+  oscillation (cm), vertical ratio (%), average power, `aerobic_te`,
+  `anaerobic_te`, `training_effect_label`, `activity_training_load`, `indoor`.
+  `aerobic_te` is Garmin's `summaryDTO.trainingEffect`, not a second number.
+- **Cadence:** everything is steps/min. The API already gives spm; FIT records
+  per-leg rpm and is converted as `2 × (cadence + fractional_cadence)`.
+- **No invented numbers:** a value Garmin marks missing is NULL. A night or a FIT
+  field with no value never becomes 0, and a day entry without a date is skipped
+  rather than stored as a row of NULLs.
+- **`collector/normalize.py`** reads `raw/` and upserts
+  (`INSERT ... ON CONFLICT ... DO UPDATE ... WHERE ... IS DISTINCT FROM`, so an
+  unchanged row keeps its `loaded_at` and is not counted). One transaction per
+  source file; a FIT file writes its laps and samples together. Default mode
+  reads only files newer than `normalize_state.last_success_at`; `--all` rebuilds
+  from every file, `--since` re-reads everything but loads rows from a date on.
+  A re-read file is authoritative for the rows it owns: a shorter FIT prunes the
+  tail of its previous laps/samples, so the database stays a function of `raw/`.
+  One stdout line: `normalized: files=… rows=… failed=…`; a file that cannot be
+  parsed is logged and counted, never fatal. Two rules keep a month consistent:
+  the three wellness month files are read together (one changed file cannot NULL
+  another's columns), and a per-day sleep file owns its date (the summaries never
+  overwrite it).
+- **Parsing** lives in `collector/parse.py` as pure functions (no DB), so it is
+  unit-tested offline; `collector/db.py` is the thin SQL layer.
+- **Backups:** `backup-pre.sh` (`pg_dump -Fc` into `backups/`, 3 newest kept) runs
+  from the nightly `.227` job before the stack is tarred.
 
-**Verify:**
-```bash
-docker compose exec db psql -U garmin -c "select count(*), min(start_time), max(start_time) from runs;"
-docker compose exec db psql -U garmin -c "select * from sleep_daily order by date desc limit 3;"
-# Compare one run and one night against Garmin Connect by eye: distance, time, avg HR, sleep total.
-```
+**Verify:** `docs/PHASE2_VERIFY.md` — port binding, `migrate` twice, `normalize
+--all` twice (identical output, `0 changed` the second time), row spot checks,
+`grafana_ro` read/must-fail-delete from `.244`, `./backup-pre.sh`, and the test
+suite run both offline and inside the image.
 
 ## Phase 3 — Backfill + schedule
 
@@ -165,6 +202,33 @@ garmin/                  # repo root → deployed to /opt/docker/garmin
 - 2026-11-09 — Run the stack on `.227`, not `.244`. `.227` gets its own nightly `/opt/docker` backup first.
 - 2026-11-09 — Raw JSON + FIT files stay on `.227` local disk under `/opt/docker/garmin/raw` (no NFS mount). Backed up nightly to the Synology. No cloud copy needed; Garmin keeps the originals too.
 - 2026-11-09 — Morning briefing: yes, delivered as a short Home Assistant push notification to my phone (n8n calls HA's `notify.mobile_app_<phone>` service with a long-lived token). Keep it short enough to read on the lock screen; tapping it opens the Grafana "This morning" dashboard.
+- 2026-11-23 — **Phase 2 schema.** `sleep_daily`, `hrv_daily`, `wellness_daily`,
+  `activities`, `runs`, `run_laps`, `run_samples` (+ `normalize_state`), keyed on
+  the natural keys `PLAN.md` listed; `loaded_at` is the last time the row
+  *changed*, which is what makes a re-run a no-op.
+- 2026-11-23 — **No foreign keys on `run_laps`/`run_samples`.** A FIT can be
+  stored while its detail JSON failed (a contained 4xx in `sync`); the data that
+  did arrive is still valid, and a constraint would throw it away.
+- 2026-11-23 — **One aerobic Training Effect column.** `summaryDTO` has
+  `trainingEffect` (labelled `AEROBIC_BASE`/`TEMPO`/…), which the activity list
+  calls `aerobicTrainingEffect`; storing it twice would invite drift.
+- 2026-11-23 — **Cadence is steps/min everywhere.** The API gives spm; FIT
+  records per-leg rpm, stored as `2 × (cadence + fractional_cadence)`.
+- 2026-11-23 — **`runs.elev_gain_m` falls back to the activity list row.**
+  `summaryDTO.elevationGain` is unconfirmed (the only detail sample is a treadmill
+  run); the list row carries `elevationGain` for outdoor runs, so the column is
+  filled from there and `source_file` names both files.
+- 2026-11-23 — **Per-day sleep wins over the summaries**, which are used for dates
+  without a per-day file. Confirmed on the one overlapping night in the samples
+  (45/45 shared fields identical); `docs/PHASE2_VERIFY.md` §9 has the check that
+  decides whether Phase 3 can drop the per-day download.
+- 2026-11-23 — **A wellness month is the unit of work.** If any of the three month
+  files changes, all three are re-read, so a partial read can never NULL columns
+  from a file that was not read.
+- 2026-11-23 — **`failed=` does not advance the watermark**, so the next run
+  retries the files that failed (upserts are idempotent, so re-reading is free).
+- 2026-11-23 — **Postgres tag is `postgres:16`** (major only): 16.x minors are
+  bugfix/security releases, and pinning a patch would quietly miss them.
 
 ## Open questions for me
 

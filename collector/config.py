@@ -12,7 +12,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-__all__ = ["ConfigError", "DEFAULT_TOKEN_CACHE_FILE", "Settings"]
+__all__ = ["ConfigError", "DEFAULT_TOKEN_CACHE_FILE", "DbSettings", "Settings", "raw_dir_from_env"]
 
 DEFAULT_TOKEN_CACHE_FILE = "/data/token.json"
 DEFAULT_RAW_DIR = "raw"
@@ -22,9 +22,27 @@ DEFAULT_TIMEOUT_S = 30.0
 DEFAULT_PAGE_LIMIT = 20
 DEFAULT_REFRESH_DAYS = 2
 
+#: Postgres defaults match the `db` service in docker-compose.yml. psycopg reads
+#: the same PG* names itself, but they are resolved here so `migrate` can print
+#: its target and so a typo fails with a message instead of a stack trace.
+DEFAULT_PGHOST = "localhost"
+DEFAULT_PGPORT = 5432
+DEFAULT_PGDATABASE = "garmin"
+DEFAULT_PGUSER = "garmin"
+DEFAULT_CONNECT_TIMEOUT_S = 10
+
 
 class ConfigError(RuntimeError):
     """A required setting is missing or a value is out of range."""
+
+
+def raw_dir_from_env(environ: Mapping[str, str] | None = None) -> Path:
+    """The raw store directory (``RAW_DIR``, default ``raw``), absolute."""
+    env = os.environ if environ is None else environ
+    raw_dir = Path(env.get("RAW_DIR") or DEFAULT_RAW_DIR).expanduser()
+    if not raw_dir.is_absolute():
+        raw_dir = raw_dir.resolve()
+    return raw_dir
 
 
 def _number(
@@ -79,9 +97,7 @@ class Settings:
                 "(see .env.example) and run through docker compose"
             )
 
-        raw_dir = Path(env.get("RAW_DIR") or DEFAULT_RAW_DIR).expanduser()
-        if not raw_dir.is_absolute():
-            raw_dir = raw_dir.resolve()
+        raw_dir = raw_dir_from_env(env)
 
         return cls(
             api_key=api_key,
@@ -105,4 +121,43 @@ class Settings:
                 env, "REFRESH_DAYS", DEFAULT_REFRESH_DAYS, int, minimum=0
             ),
             today=today or date.today(),
+        )
+
+
+@dataclass(frozen=True)
+class DbSettings:
+    """Where the collector database lives, resolved from the PG* environment.
+
+    ``sync`` needs none of this: only ``migrate`` and ``normalize`` do, so the
+    Garmin API key is not required for them.
+    """
+
+    host: str
+    port: int
+    dbname: str
+    user: str
+    password: str = field(repr=False)
+    connect_timeout_s: int = DEFAULT_CONNECT_TIMEOUT_S
+
+    def describe(self) -> str:
+        """``user@host:port/db`` for log lines -- never includes the password."""
+        return f"{self.user}@{self.host}:{self.port}/{self.dbname}"
+
+    @classmethod
+    def from_env(cls, environ: Mapping[str, str] | None = None) -> DbSettings:
+        env = os.environ if environ is None else environ
+        return cls(
+            host=(env.get("PGHOST") or DEFAULT_PGHOST).strip(),
+            port=_number(env, "PGPORT", DEFAULT_PGPORT, int, minimum=1, maximum=65535),
+            dbname=(env.get("PGDATABASE") or DEFAULT_PGDATABASE).strip(),
+            user=(env.get("PGUSER") or DEFAULT_PGUSER).strip(),
+            password=(env.get("PGPASSWORD") or "").strip(),
+            connect_timeout_s=_number(
+                env,
+                "PGCONNECT_TIMEOUT",
+                DEFAULT_CONNECT_TIMEOUT_S,
+                int,
+                minimum=1,
+                maximum=60,
+            ),
         )
