@@ -1,6 +1,8 @@
 # Phase 5 — Grafana datasource, three dashboards, alerts on the phone
 
-**Status:** proposed, awaiting approval. Nothing below is implemented yet.
+**Status:** approved 2026-11-25 (D1 = (a), D2–D6 as proposed, D7 approved) and
+**built** — §11 records the eight changes the approval added, all of them applied.
+Verification, batch by batch: `docs/PHASE5_VERIFY.md`.
 
 Scope: **the datasource, three provisioned dashboards, and delivery of the
 existing Prometheus rules to the phone.** No morning briefing, no n8n, no Home
@@ -8,9 +10,10 @@ Assistant sensors (Phase 6). The alert rules themselves do not change: they stay
 `monitoring/garmin-rules.yml`, which is the single source of truth, and nothing here
 re-creates them as Grafana alerts.
 
-Every panel reads Phase 4 **views only** — with one gap I need a decision on (§11
-D1): no view exposes per-run kilometres/pace/HR/load for the "recent runs" table on
-the Runs dashboard.
+Every panel reads Phase 4 **views only**, plus Phase 5's `runs_overview` (§11 D1)
+— no dashboard reads a base table, except the run-detail panels (`runs`, `run_laps`,
+`run_samples`) and resting HR, which comes straight from `wellness_daily` because no
+view exposes it.
 
 ---
 
@@ -19,15 +22,15 @@ the Runs dashboard.
 | File | What |
 |---|---|
 | `grafana/provisioning/datasources/garmin.yml` | the Postgres datasource, `uid: garmin-pg`, not editable, password from the environment |
-| `grafana/provisioning/dashboards/garmin.yml` | file provider: folder **Garmin**, `allowUiUpdates: false`, reads `/var/lib/grafana/dashboards` |
+| `grafana/provisioning/dashboards/garmin.yml` | file provider: folder **Garmin**, `allowUiUpdates: false`, reads `/etc/grafana/dashboards` |
 | `grafana/dashboards/garmin-morning.json` | dashboard 1, `uid: garmin-morning` |
 | `grafana/dashboards/garmin-runs.json` | dashboard 2, `uid: garmin-runs` |
 | `grafana/dashboards/garmin-run-detail.json` | dashboard 3, `uid: garmin-run-detail` |
 | `monitoring/alertmanager.yml` | one route, one webhook receiver, `url_file` for the HA URL |
 | `monitoring/prometheus.yml.example` | the reference shape of `.244`'s `prometheus.yml` with the `alerting:` block — so `promtool check config` can validate the snippet (§8) |
 | `ha/garmin_alerts.yaml` | the HA automation, webhook id as a placeholder |
-| `migrations/007_runs_overview.sql` | **only if D1 says yes**: one view over `runs` + `run_hr_drift` for the recent-runs table |
-| `tests/yamlmini.py` | a ~90-line stdlib reader for the YAML subset these files use (no PyYAML, no new dependency) |
+| `migrations/007_runs_overview.sql` | the view the recent-runs table reads: `runs` + `run_hr_drift`, granted to `grafana_ro` |
+| `tests/yamlmini.py` | a ~280-line stdlib reader for the YAML subset these files use (no PyYAML, no new dependency) |
 | `tests/test_dashboards.py` | offline: dashboard JSON shape, datasource uid everywhere, relation allowlist, no literal ACWR thresholds, no secrets |
 | `tests/test_dashboard_sql_live.py` | live: **every panel's SQL runs**, as `grafana_ro`, and returns rows |
 | `tests/test_ha_automation.py` | offline: the HA YAML parses, and its templates only read fields Alertmanager sends |
@@ -50,11 +53,11 @@ datasources:
     uid: garmin-pg
     type: grafana-postgresql-datasource
     url: 192.168.0.227:5433
-    database: garmin
     user: grafana_ro
     isDefault: false
     editable: false
     jsonData:
+      database: garmin
       sslmode: disable
       postgresVersion: 1600
       timescaledb: false
@@ -62,19 +65,13 @@ datasources:
       maxIdleConns: 2
       connMaxLifetime: 14400
     secureJsonData:
-      password: $__env{GARMIN_GRAFANA_RO_PASSWORD}
+      password: $GARMIN_GRAFANA_RO_PASSWORD
 ```
 
-**Which expansion, and why.** `$__env{VAR}` is the form Grafana documents for
-*provisioning* files: it is expanded by the provisioning reader before the YAML is
-parsed, so it works for `secureJsonData.password`, which is not a query and never
-sees Grafana's `${…}` dashboard-variable interpolation. `${VAR}` would work in some
-Grafana contexts but collides conceptually with query-time interpolation — the one
-place where a literal `${` appears in this phase is the SQL, where `${…}` *means a
-dashboard variable*, and I would rather not have two different `${` semantics in the
-same directory. If 13.3.2 turns out not to expand `$__env{}` here, the fallback is
-`${GARMIN_GRAFANA_RO_PASSWORD}` and it is a one-line change; the verify doc checks
-the datasource's health, which fails loudly either way (UNCONFIRMED §10).
+**Which form, and why.** The plain `$VAR` form: Grafana 13's provisioning docs list
+`$VAR` and `${VAR}`, and the plain form cannot be expanded twice if the password
+happens to contain a `$`. The database name sits in `jsonData.database`, because the
+top-level key is deprecated in the Postgres plugin.
 
 `editable: false`, a fixed `uid`, and every dashboard **and every panel target**
 refers to `{"type": "grafana-postgresql-datasource", "uid": "garmin-pg"}` — never
@@ -94,7 +91,7 @@ providers:
     allowUiUpdates: false
     updateIntervalSeconds: 30
     options:
-      path: /var/lib/grafana/dashboards
+      path: /etc/grafana/dashboards
       foldersFromFilesStructure: false
 ```
 
@@ -111,6 +108,11 @@ All three dashboards carry `"timezone": "America/Los_Angeles"`, `"refresh": "5m"
 `$__timeFilter(...)` on that same expression. Without the `at time zone`, Grafana
 would read a bare `date` as UTC midnight and every point would show at 16:00 or
 17:00 the day before in Pacific time.
+
+**No panel SQL asks the server what day it is.** The Postgres server runs UTC, so a
+`current_date - 60` filter would silently mean 16:00 the previous day; the 60-day
+panels take their window from the panel instead (`"timeFrom": "60d"`), and
+`tests/test_dashboards.py` fails if `current_date` or `now()::date` reappears.
 
 ---
 
@@ -207,7 +209,6 @@ select (date::timestamp at time zone analysis_tz()) as time,
        base_mean_ms - base_sd_ms                 as "mean - 1 SD"
 from hrv_vs_baseline
 where $__timeFilter((date::timestamp at time zone analysis_tz()))
-  and date >= (current_date - 60)
 order by date
 ```
 
@@ -225,7 +226,6 @@ select (date::timestamp at time zone analysis_tz()) as time,
        resting_hr_bpm                             as "resting HR"
 from wellness_daily
 where $__timeFilter((date::timestamp at time zone analysis_tz()))
-  and date >= (current_date - 60)
 order by date
 ```
 
@@ -239,7 +239,6 @@ select (date::timestamp at time zone analysis_tz()) as time,
        wake_sd_min                                as "wake time SD"
 from sleep_consistency
 where $__timeFilter((date::timestamp at time zone analysis_tz()))
-  and date >= (current_date - 60)
 order by date
 ```
 
@@ -322,30 +321,34 @@ Unit `none` (metres per minute per beat). Points for the runs, a line for the me
 
 ```sql
 select r.activity_id,
-       r.start_time_local::date                                  as "date",
-       round((r.distance_m / 1000.0)::numeric, 2)                as "km",
-       round(r.avg_pace_s_per_km::numeric, 0)                    as "pace s/km",
-       round(r.avg_hr_bpm::numeric, 0)                           as "avg HR",
-       round(r.activity_training_load::numeric, 0)                as "load",
-       round(d.drift_pct::numeric, 1)                            as "drift %",
-       r.indoor                                                  as "treadmill"
-from runs r
-left join run_hr_drift d using (activity_id)
+       r.local_date                                   as "date",
+       round(r.distance_km::numeric, 2)               as "km",
+       round(r.avg_pace_s_per_km::numeric, 0)         as "pace",
+       round(r.avg_hr_bpm::numeric, 0)                as "avg HR",
+       round(r.activity_training_load::numeric, 0)    as "load",
+       round(r.drift_pct::numeric, 1)                 as "drift %",
+       r.indoor                                       as "treadmill",
+       (extract(epoch from (r.start_time_local at time zone analysis_tz())) * 1000)::bigint - 60000
+                                                      as "from_ms",
+       (extract(epoch from (r.start_time_local at time zone analysis_tz())) * 1000
+        + coalesce(r.moving_duration_s, 0) * 1000)::bigint + 60000
+                                                      as "to_ms"
+from runs_overview r
+where r.start_time_local is not null
 order by r.start_time_local desc
 limit 20
 ```
 
-Reads `runs.{activity_id,start_time_local,distance_m,avg_pace_s_per_km,avg_hr_bpm,activity_training_load,indoor}`
-and `run_hr_drift.drift_pct` (a materialized view, so still a view).
+Reads `runs_overview` only — the view from `migrations/007_runs_overview.sql`
+(D1 = (a)), which is `runs` joined to `run_hr_drift`. So dashboards 1 and 2 read no
+base table at all.
 
-**This is the panel that breaks the "views only" rule** — `runs` is a table. See
-D1 (§11): either a five-column view (`007_runs_overview.sql`) is added and this SQL
-reads it, or this one panel is allowed to read `runs` and the rule is scoped to
-"dashboards 1 and 2 read views, except this table".
-
-`activity_id` is selected, hidden, and carries the data link
-`/d/garmin-run-detail/?var-activity_id=${__data.fields.activity_id}` — the row opens
-the detail dashboard on that run. Units: `km`, `s/km`, `bpm`, `none`, `percent`.
+`activity_id`, `from_ms` and `to_ms` are selected and hidden; the row carries the
+data link
+`/d/garmin-run-detail/?var-activity_id=${__data.fields.activity_id}&from=${__data.fields.from_ms}&to=${__data.fields.to_ms}`
+— **the link carries the run's own time window**, because the detail dashboard
+cannot know when the run was, and a 30-minute run inside a 90-day range would be a
+sliver. Units: `km`, `clocks` (mm:ss), `bpm`, `none`, `percent`.
 
 ---
 
@@ -357,11 +360,11 @@ and `run_samples` directly.
 ### 5.1 Template variable `activity_id`
 
 ```sql
-select coalesce(start_time_local::date::text || ' · '
-                || round((distance_m / 1000.0)::numeric, 2)::text || ' km',
-                activity_id::text)          as __text,
-       activity_id::text                    as __value
-from runs
+select coalesce(r.local_date::text || ' · '
+                || round(r.distance_km::numeric, 2)::text || ' km',
+                r.activity_id::text) as __text,
+       r.activity_id::text             as __value
+from runs_overview
 where start_time_local is not null
 order by start_time_local desc
 limit 50
@@ -379,7 +382,7 @@ number and compares against `bigint` without a cast.
 select start_time_local::date                       as "date",
        round((distance_m / 1000.0)::numeric, 2)     as "km",
        round((moving_duration_s / 60.0)::numeric, 1) as "moving min",
-       round(avg_pace_s_per_km::numeric, 0)         as "pace s/km",
+       round(avg_pace_s_per_km::numeric, 0)         as "pace",
        round(avg_hr_bpm::numeric, 0)                as "avg HR",
        round(max_hr_bpm::numeric, 0)                as "max HR",
        round(elev_gain_m::numeric, 0)               as "elev gain m",
@@ -398,7 +401,7 @@ Reads `runs` — one row.
 ```sql
 select (r.start_time + make_interval(secs => s.t_s)) as time,
        case when s.speed_m_per_s > 0
-            then 1000.0 / s.speed_m_per_s end       as "pace s/km",
+            then 1000.0 / s.speed_m_per_s end       as "pace",
        s.hr_bpm                                     as "HR"
 from run_samples s
 join runs r using (activity_id)
@@ -409,8 +412,8 @@ order by s.t_s
 Reads `run_samples.{t_s,speed_m_per_s,hr_bpm}` and `runs.start_time`. `time` is the
 true instant (`start_time` is `timestamptz`, plus the sample offset), so Grafana
 renders it in the dashboard's zone without guessing. Pace on the **right** axis
-(`s/km`, lower is faster), HR on the left (`bpm`). Speed `0` (standing) is a gap, not
-a 1000 s/km spike.
+(`clocks`, so 300 s/km reads as 5:00 and lower is faster), HR on the left (`bpm`).
+Speed `0` (standing) is a gap, not a 1000 s/km spike.
 
 ### 5.4 `Elevation` — `timeseries`
 
@@ -431,7 +434,7 @@ Reads `run_samples.altitude_m`. Unit `lengthm`, filled.
 select lap_no                                       as "lap",
        round((distance_m / 1000.0)::numeric, 2)     as "km",
        round((elapsed_s / 60.0)::numeric, 1)        as "elapsed min",
-       round(avg_pace_s_per_km::numeric, 0)         as "pace s/km",
+       round(avg_pace_s_per_km::numeric, 0)         as "pace",
        round(avg_hr_bpm::numeric, 0)                as "avg HR",
        round(max_hr_bpm::numeric, 0)                as "max HR",
        round(avg_cadence_spm::numeric, 0)           as "cadence spm",
@@ -560,19 +563,24 @@ with one line per alert, each prefixed `resolved: ` when it is resolved — the 
   "grafana-postgresql-datasource", "uid": "garmin-pg"}` — and so does the panel
   itself, so nothing falls back to the default datasource;
 * the ACWR panel's SQL reads `analysis_config` for both thresholds and **no**
-  dashboard contains the literals `1.3` or `1.5` in a threshold step, an SQL string
-  or an axis bound;
+  dashboard contains the numbers `1.3` or `1.5` anywhere at all;
+* **no panel SQL asks the server for the date**: `current_date` and `now()::date`
+  are banned, and every panel using `$__timeFilter` converts its date with
+  `at time zone analysis_tz()`; the panels titled "… 60 days" must carry
+  `timeFrom: "60d"`, because their window is the panel's, not the SQL's;
 * **relation allowlist**: every `from`/`join` target in every SQL is a Phase-4 view
   (`sleep_vs_baseline`, `sleep_consistency`, `hrv_vs_baseline`, `daily_load`,
   `training_load`, `weekly_volume`, `aerobic_efficiency`, `run_hr_drift`,
-  `readiness_daily`, `analysis_config`, `analysis_config_text`), with `runs`,
-  `run_laps`, `run_samples` allowed **only** in `garmin-run-detail` (plus the D1
-  decision for the recent-runs table);
+  `readiness_daily`, `runs_overview`, `analysis_config`, `analysis_config_text`),
+  with `runs`, `run_laps`, `run_samples` allowed **only** in `garmin-run-detail`
+  and exactly one table (`wellness_daily`, for resting HR, which no view exposes)
+  allowed anywhere;
 * `provisioning/datasources/garmin.yml` (via `tests/yamlmini.py`): `uid`,
-  `type`, `url`, `database`, `user`, `sslmode: disable`, `editable: false`, and a
-  password that is an environment placeholder, never a value;
+  `type`, `url`, `user`, `jsonData.database`, `jsonData.sslmode: disable`,
+  `editable: false`, no deprecated top-level `database`, and a password that is the
+  `$GARMIN_GRAFANA_RO_PASSWORD` placeholder, never a value;
 * `provisioning/dashboards/garmin.yml`: folder `Garmin`, `allowUiUpdates: false`,
-  `path: /var/lib/grafana/dashboards`;
+  `path: /etc/grafana/dashboards`;
 * `monitoring/alertmanager.yml`: exactly one receiver, `url_file` and **no** `url`,
   `send_resolved: true`, `group_by == ['alertname']`, `repeat_interval` ≥ 6 h, and
   the route names a receiver that exists;
@@ -595,7 +603,7 @@ with one line per alert, each prefixed `resolved: ` when it is resolved — the 
   in `{trigger.json.alerts, trigger.json.status, alert.status,
   alert.labels.alertname, alert.annotations.summary}`.
 
-`tests/yamlmini.py` — ~90 lines: block mappings, block sequences (including
+`tests/yamlmini.py` — ~280 lines with its docstrings: block mappings, block sequences (including
 `- key: value` items), plain/quoted scalars, block scalars (`|`, `>-`), comments and
 blank lines. It raises `YamlError` for flow collections, anchors, tabs and multiple
 documents. It exists because PyYAML is not available and a new dependency is not
@@ -645,21 +653,26 @@ On `.244`, the files land under `/opt/docker/monitoring/` (before/after `diff` i
 | `alertmanager.yml` | `/opt/docker/monitoring/alertmanager/alertmanager.yml` |
 | `prometheus.yml.example` | nothing — it is the reference for the hand edit |
 
-### 8.1 `docker-compose.yml` — three edits
+### 8.1 `docker-compose.yml` — four edits
+
+The existing `grafana` service already lists its environment as a **list**
+(`- GF_USERS_ALLOW_SIGN_UP=false`, `- GF_ADMIN_PASSWORD=…`), so this is one more
+list item, not a map:
 
 ```yaml
 services:
   grafana:
     image: grafana/grafana:13.3.2          # 1. was: grafana/grafana:latest
-    environment:                            # 2. new block
-      GARMIN_GRAFANA_RO_PASSWORD: ${GARMIN_GRAFANA_RO_PASSWORD:?set it in .env}
+    environment:                            # 2. one new list item
+      - GF_USERS_ALLOW_SIGN_UP=false        #    (already there)
+      - GARMIN_GRAFANA_RO_PASSWORD=${GARMIN_GRAFANA_RO_PASSWORD:?set it in .env}
     volumes:                                # 3. two new mounts, next to grafana_data
       - grafana_data:/var/lib/grafana
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
-      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - ./grafana/dashboards:/etc/grafana/dashboards:ro
 
-  alertmanager:                             # new service
-    image: prom/alertmanager:v0.28.1
+  alertmanager:                             # 4. new service
+    image: prom/alertmanager:v0.33.0
     restart: unless-stopped
     networks:
       - monitoring
@@ -695,8 +708,11 @@ port, it belongs behind the same reverse proxy as Grafana, not on a bare port.
 GARMIN_GRAFANA_RO_PASSWORD=<the grafana_ro password>
 ```
 
+The dashboards are mounted at `/etc/grafana/dashboards` — outside the `grafana_data`
+volume on purpose, so restoring the volume cannot resurrect an old dashboard.
+
 The secret file for the webhook, owned by the container's user so a mode-600 file is
-still readable by Alertmanager:
+still readable by Alertmanager (the image runs as `nobody`, uid 65534):
 
 ```bash
 sudo install -d -m 700 -o 65534 -g 65534 /opt/docker/monitoring/alertmanager/secrets
@@ -744,12 +760,11 @@ phase. The shape:
    `docker compose up -d --no-deps grafana prometheus alertmanager` then
    `docker compose ps` (three services up, node_exporter untouched).
 6. **Datasource health** — first `set -a; . ./.env; set +a` (the admin password
-   lives in `.env`, mode 600, and is never typed on the command line), then
-   `docker compose exec grafana wget -qO- --user=admin
-   --password="$GF_ADMIN_PASSWORD"
+   lives in `.env`, mode 600, and is never typed on the command line), then, from
+   the host, `curl -s -u "admin:$GF_ADMIN_PASSWORD"
    http://localhost:3000/api/datasources/uid/garmin-pg/health` ⇒
-   `{"message":"Database Connection OK"}`. If the image has no `wget`, the host port
-   works equally — `docker compose port grafana 3000` says whether there is one.
+   `{"message":"Database Connection OK"}`. Grafana publishes 3000, so no container
+   gymnastics are needed.
 7. **Dashboards provisioned** — `/api/folders` shows `Garmin`,
    `/api/search?folderIds=<id>` lists the three uids.
 8. **Spot check** — the readiness light and reasons on the dashboard equal
@@ -757,8 +772,11 @@ phase. The shape:
    same for the newest HRV point vs `select date, last_night_avg_ms from hrv_vs_baseline
    order by date desc limit 1`.
 9. **End to end** — `docker compose exec alertmanager amtool --alertmanager.url=http://localhost:9093
-   alert add alertname=GarminTest severity=warning summary="phase 5 end to end test"
-   --end=$(date -u -d '+3 min' +%Y-%m-%dT%H:%M:%SZ)` ⇒ the phone buzzes within ~30 s;
+   alert add alertname=GarminTest severity=warning
+   --annotation=summary="phase 5 end to end test"
+   --end=$(date -u -d '+3 min' +%Y-%m-%dT%H:%M:%SZ)` (the `--annotation=` prefix
+   matters: a bare `summary=` would be read as a label and the message would fall
+   back to the alertname) ⇒ the phone buzzes within ~30 s;
    after the end time and one `group_interval` the resolved message arrives.
    Then `… amtool alert query` ⇒ no alerts, and `docker compose logs alertmanager |
    tail` shows the two notifications.
@@ -777,57 +795,85 @@ phase. The shape:
 
 | What | Why | How it gets settled |
 |---|---|---|
-| `$__env{VAR}` expansion in Grafana 13.3.2's datasource provisioning | the mechanism is documented for provisioning, but I cannot run 13.3.2 here | §9 batch 6 fails loudly; fallback is `${GARMIN_GRAFANA_RO_PASSWORD}` |
-| Grafana's published host port | you did not mention one; `docker compose port grafana 3000` answers it | §9 batch 6 |
-| `prom/alertmanager:v0.28.1` exists, and supports `url_file` | no registry access from here; `url_file` needs Alertmanager ≥ 0.26 | `docker compose pull alertmanager` in batch 5 |
+| `$GARMIN_GRAFANA_RO_PASSWORD` (plain form) is expanded by 13.3.2's provisioning reader | the documented forms are `$VAR` and `${VAR}`; I cannot run 13.3.2 here | §9 batch 6 fails loudly (`password authentication failed`) |
+| `prom/alertmanager:v0.33.0` exists, and supports `url_file` | no registry access from here; `url_file` needs Alertmanager ≥ 0.26 | `docker compose pull alertmanager` in batch 5 |
 | Alertmanager's container user (65534) and its write access to the named volume | image default, not checked here | `docker compose logs alertmanager` in batch 5 |
 | HA accepting the webhook with `local_only: true` from a bridge-network container | the request arrives from the docker gateway (private, so it should pass) | §9 batch 9 |
-| Grafana 13's exact JSON for `grafana-postgresql-datasource`: the datasource `jsonData` keys and the target shape (`rawSql`/`format`) | the plugin is newer than most documentation, which still shows `postgres`; I also dropped `access: proxy`, removed in Grafana 10 | provisioning logs in batch 5, datasource health in batch 6, the live panel-SQL test |
+| Grafana 13's exact JSON for `grafana-postgresql-datasource`: the remaining `jsonData` keys and the target shape (`rawSql`/`format`) | the plugin is newer than most documentation, which still shows `postgres`; `access: proxy` is dropped (removed in Grafana 10) and `database` moved into `jsonData` | provisioning logs in batch 5, datasource health in batch 6, the live panel-SQL test |
+| The panel type/options keys (`stat` value mappings, `table` data links, per-panel `timeFrom`) | rendered, not parsed, and nothing here can render | your first look, §9 batch 7 |
 | `wellness_daily.resting_hr_bpm` coverage | Garmin does not always report it (~how often is unknown) | the panel simply has gaps |
 | The dashboards' visual layout | not verifiable without a browser | your first look |
 
 ---
 
-## 11. Questions for you
+## 11. Answers (approved 2026-11-25)
 
-1. **D1 — the one rule I cannot satisfy as written.** The Runs dashboard's "recent
-   runs" table needs per-run km/pace/HR/load, and no Phase 4 view exposes them
-   (`aerobic_efficiency` is easy outdoor runs only, `run_hr_drift` is outdoor ≥ 20
-   min with no distance or HR, `weekly_volume` is aggregated). Two ways out:
-   **(a, recommended)** a five-column view in `migrations/007_runs_overview.sql`
-   (`activity_id`, local date, km, pace, avg HR, load, indoor, drift %), granted to
-   `grafana_ro`, so "dashboards read views only" stays literally true and Phase 6
-   gets the same table; **(b)** let exactly that one panel read `runs`, and the rule
-   becomes "views only, except the recent-runs table and the run-detail dashboard".
-2. **D2 — ACWR colours.** I removed the red/yellow *colouring* of the ACWR line so
-   that no `1.3`/`1.5` exists in the JSON at all; the two config-driven lines carry
-   the meaning. If you would rather have the line change colour, Grafana requires
-   literal threshold numbers in the panel, which contradicts "read from
-   `analysis_config`". Preference?
-3. **D3 — "today's readiness" when today has no night yet.** The panel shows the
-   most recent recorded morning and its date, rather than an empty panel. OK?
-4. **D4 — `repeat_interval: 12h`, `group_interval: 2m`, `group_wait: 30s`.**
-   Confirm the reminder cadence; 2m on `group_interval` is what makes the resolved
-   message arrive promptly in the verify run.
-5. **D5 — no host port for Alertmanager** (§8.1). Confirm, or say which port you want.
-6. **D6 — the extra "too little training below" line** on the acute/chronic chart
-   (the `readiness_acwr_min_chronic` guard from migration 006). Keep it or drop it?
-7. **D7 — `tests/yamlmini.py`.** A hand-rolled YAML subset reader, because PyYAML is
-   not available and no new dependency is allowed. The alternative is text-pattern
-   assertions, which cannot really claim the file "parses". OK to add it?
+D1 **(a)** — `migrations/007_runs_overview.sql` exists, is granted to `grafana_ro`,
+and the recent-runs table reads it. The allowlist is tight: `runs`, `run_laps`,
+`run_samples` only in `garmin-run-detail`; `wellness_daily` only for resting HR.
 
----
+D2–D6 **as proposed**: no ACWR colouring in the JSON (the two config-driven lines
+carry the meaning); the readiness stat shows the latest recorded morning beside its
+date; `repeat_interval: 12h` with `group_interval: 2m`; no Alertmanager host port;
+the `readiness_acwr_min_chronic` guard line stays on the load chart.
 
-## 12. What I cannot verify
+D7 **approved**, and `tests/yamlmini.py` got its own test module
+(`tests/test_yamlmini.py`, 37 tests): one per supported construct — mappings,
+sequences of scalars and of mappings, nested sequences, quoted/plain/typed scalars,
+literal and folded block scalars — plus one per refusal: tabs, flow sequences, flow
+mappings, anchors, aliases, a second document, a duplicate key, a quoted key, a bare
+line, bad indentation, an unterminated quote.
 
-No network, no SSH, no Postgres, no Grafana, no Alertmanager from here. So:
+Eight changes on top of the proposal, all applied:
 
-* none of the SQL has run against the real database (the live panel test will, on
-  `.227`, in the container);
-* no dashboard has ever been rendered — §10's layout row and Grafana's target JSON
-  are the two things a browser would settle in a minute;
-* `promtool`/`amtool` checks are verify-doc steps for you to run, not something I
-  can execute;
-* the HA automation has not been through HA's YAML validator; pasting it in is the
-  real test, and the offline test only proves the subset I can parse and the
-  template's field usage.
+1. **Datasource password** is the plain `$GARMIN_GRAFANA_RO_PASSWORD`, and the
+   database name moved into `jsonData.database` (the top-level key is deprecated).
+   The `$__env{}` reasoning is gone: Grafana 13 documents `$VAR`/`${VAR}` for
+   provisioning, the plain form cannot be tree-expanded twice if the password
+   contains a `$`, and dashboard JSON is never environment-expanded anyway.
+2. **`.244`'s Grafana environment is a list**, so the new variable is a list item
+   (`- GARMIN_GRAFANA_RO_PASSWORD=${…:?…}`), not a map — §8.1.
+3. **No `current_date` in panel SQL.** The three 60-day panels carry
+   `"timeFrom": "60d"` and the SQL has no date arithmetic of its own; the server's
+   clock is UTC and is never asked what day it is locally. `tests/test_dashboards.py`
+   enforces it.
+4. **Batch 9 uses `--annotation=summary=…`** — a bare `summary=` would set a label.
+5. **Alertmanager pinned to `v0.33.0`**, not the 0.28 series.
+6. **Dashboards mount at `/etc/grafana/dashboards`**, outside `grafana_data`, and
+   the provider's `path` says the same.
+7. **Pace is shown in `clocks`** (mm:ss), not as a raw seconds-per-kilometre number
+   — in the run table, the run-detail summary, the laps table and the right-hand
+   pace axis.
+8. **Grafana's 3000 is published on `.244`**, so batch 6 uses
+   `curl -u "admin:$GF_ADMIN_PASSWORD" http://localhost:3000/...` from the host
+   after sourcing `.env`; the container-`wget` variant and its UNCONFIRMED row are
+   gone.
+
+## 12. What was and was not verified
+
+Run here, offline: `python3 -m unittest` — **461 tests, OK (101 skipped)**, the
+skips being everything that needs `psycopg`, `prometheus_client` or `fitdecode`. The
+new modules:
+
+| Module | Tests | Offline? |
+|---|---|---|
+| `tests/test_dashboards.py` | 25 | yes — JSON, SQL boundaries, provisioning, alert config, secrets |
+| `tests/test_yamlmini.py` | 39 | yes — every supported construct and every refusal |
+| `tests/test_ha_automation.py` | 9 | yes — the automation parses and reads only real payload fields |
+| `tests/test_dashboard_sql_live.py` | 5 | **no** — needs Postgres; runs in the container, batch 0 |
+
+Also checked by hand: every identifier in all 18 panel queries resolves to a real
+column or view in `migrations/001–007`, and every relation is created by a
+migration.
+
+Not verified from here, and stated as such in `docs/PHASE5_VERIFY.md`:
+
+* the panel SQL has **never run against a real database** from this side — batch 0
+  is where it does;
+* no dashboard has ever been rendered: layout, the readiness stat's mappings and the
+  pace axis are one look away;
+* `promtool`/`amtool` were not executed;
+* nothing on `.244` was touched — the compose edit, the `prometheus.yml` edit, the
+  Alertmanager container, the datasource and the phone notification are all yours;
+* Home Assistant's own validator has not seen the automation; `tests/yamlmini.py` is
+  our parser, not HA's.

@@ -1,0 +1,37 @@
+# Alertmanager for the Garmin rules. Prometheus evaluates
+# monitoring/garmin-rules.yml and pushes firing alerts here; this file decides
+# where they go, which is Home Assistant on .244, which notifies the phone.
+#
+# The Home Assistant webhook URL contains the secret webhook id, so it is NOT in
+# this file. url_file names a file that exists only on .244
+# (/opt/docker/monitoring/alertmanager/secrets/ha_webhook_url, mode 600, owned by
+# the container's user) and is read when a notification is sent -- which is why
+# `amtool check-config` passes even before that file exists.
+#
+# Grouping: one notification per alertname. Grouping by nothing bundles unrelated
+# problems into one message; grouping by severity would collapse two criticals.
+# repeat_interval 12 h: a stale collector reminds you twice a day, not 24 times.
+# group_interval 2 min is short on purpose -- alerts here are rare, and it makes
+# a resolved message arrive while you still remember what fired.
+#
+# No inhibit rules: GarminWatchNotSyncing already carries
+# `and on() (time() - garmin_last_run_success < 6*3600)` in the rule itself, so
+# the inhibition lives where the rule tests prove it.
+
+global:
+  resolve_timeout: 5m
+
+route:
+  receiver: garmin-phone
+  group_by:
+    - alertname
+  group_wait: 30s
+  group_interval: 2m
+  repeat_interval: 12h
+
+receivers:
+  - name: garmin-phone
+    webhook_configs:
+      - url_file: /etc/alertmanager/secrets/ha_webhook_url
+        send_resolved: true
+        max_alerts: 0

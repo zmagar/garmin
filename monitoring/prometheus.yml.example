@@ -1,0 +1,41 @@
+# The shape .244's prometheus.yml has after the Phase 5 edits.
+#
+# This file is NOT a replacement for the real one: .244 already scrapes the Garmin
+# collector and loads garmin-rules.yml. It exists so that
+#   docker compose exec prometheus promtool check config /etc/prometheus/prometheus.yml.example
+# can validate the alerting block and the rule file together, and so that a diff
+# against the real file shows exactly what Phase 5 changed -- which is the
+# alerting: block and nothing else.
+#
+# Phase 5 added exactly this:
+#   alerting:
+#     alertmanagers:
+#       - static_configs:
+#           - targets: ['alertmanager:9093']
+#
+# Target lists are written block-style here only so tests/yamlmini.py (which
+# deliberately refuses flow collections) can read this file; Prometheus accepts
+# either form.
+
+global:
+  scrape_interval: 1m
+  evaluation_interval: 1m
+
+rule_files:
+  - /etc/prometheus/garmin-rules.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets:
+            - 'alertmanager:9093'
+
+scrape_configs:
+  - job_name: garmin
+    static_configs:
+      - targets:
+          - '192.168.0.227:9466'
+  - job_name: prometheus
+    static_configs:
+      - targets:
+          - 'localhost:9090'

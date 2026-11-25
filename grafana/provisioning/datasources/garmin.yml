@@ -1,0 +1,30 @@
+# The Garmin database, provisioned rather than clicked.
+#
+# The password is never in this file: Grafana expands $GARMIN_GRAFANA_RO_PASSWORD
+# from its own environment, and .244's monitoring .env holds the value (mode 600).
+# The plain $VAR form is the one Grafana 13 documents for provisioning, and it
+# cannot be expanded twice if the password itself contains a "$".
+#
+# editable: false and a fixed uid mean a rename in the UI cannot break a
+# dashboard: every panel refers to {"type": ..., "uid": "garmin-pg"}.
+
+apiVersion: 1
+
+datasources:
+  - name: Garmin
+    uid: garmin-pg
+    type: grafana-postgresql-datasource
+    url: 192.168.0.227:5433
+    user: grafana_ro
+    isDefault: false
+    editable: false
+    jsonData:
+      database: garmin
+      sslmode: disable
+      postgresVersion: 1600
+      timescaledb: false
+      maxOpenConns: 4
+      maxIdleConns: 2
+      connMaxLifetime: 14400
+    secureJsonData:
+      password: $GARMIN_GRAFANA_RO_PASSWORD

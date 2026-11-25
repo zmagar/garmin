@@ -1,0 +1,21 @@
+# Dashboards from files. The JSON in grafana/dashboards is the truth: an edit in
+# the browser is discarded on the next scan, because these files are reviewed in
+# the repo (allowUiUpdates: false).
+#
+# /etc/grafana/dashboards is a read-only bind mount from the host, kept out of the
+# grafana_data volume so a volume restore cannot resurrect an old dashboard.
+
+apiVersion: 1
+
+providers:
+  - name: garmin
+    orgId: 1
+    folder: Garmin
+    folderUid: garmin
+    type: file
+    disableDeletion: false
+    allowUiUpdates: false
+    updateIntervalSeconds: 30
+    options:
+      path: /etc/grafana/dashboards
+      foldersFromFilesStructure: false

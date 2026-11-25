@@ -1,0 +1,368 @@
+"""The dashboards and their provisioning: structure, datasource, SQL boundaries.
+
+Offline on purpose -- no database, no Grafana. What is checked here is everything
+that would otherwise only show up as a broken panel in the browser: a dashboard
+without its fixed uid, a target that falls back to the default datasource, a panel
+that quietly reads a table instead of a view, a threshold typed into the JSON
+instead of read from ``analysis_config``, a date compared against the server's
+``current_date`` (the server is UTC), or a secret committed by accident.
+
+The SQL itself is executed for real in ``tests/test_dashboard_sql_live.py``.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import unittest
+from pathlib import Path
+
+from tests import yamlmini
+
+ROOT = Path(__file__).resolve().parent.parent
+DASHBOARD_DIR = ROOT / "grafana" / "dashboards"
+
+DATASOURCE = {"type": "grafana-postgresql-datasource", "uid": "garmin-pg"}
+EXPECTED_UIDS = {"garmin-morning", "garmin-runs", "garmin-run-detail"}
+
+#: The Phase 4 views (plus the two config tables and Phase 5's runs_overview).
+#: A dashboard panel may read these and nothing else.
+VIEWS = {
+    "sleep_vs_baseline",
+    "sleep_consistency",
+    "hrv_vs_baseline",
+    "daily_load",
+    "training_load",
+    "weekly_volume",
+    "aerobic_efficiency",
+    "run_hr_drift",
+    "readiness_daily",
+    "runs_overview",
+    "analysis_config",
+    "analysis_config_text",
+}
+
+#: Only the run-detail dashboard may read the run base tables
+#: (docs/PHASE5_PLAN.md §11 D1).
+DETAIL_ONLY = {"runs", "run_laps", "run_samples"}
+
+#: Read by a dashboard although it is a table, not a view: no Phase 4 view exposes
+#: resting heart rate, and the approved plan's resting-HR panel names this table
+#: (§3.8). Keeping the exception to one named table is the point of listing it.
+TABLE_ALLOWED = {"wellness_daily"}
+
+#: Files Phase 5 adds that must never carry a secret.
+PHASE5_FILES = (
+    "grafana/provisioning/datasources/garmin.yml",
+    "grafana/provisioning/dashboards/garmin.yml",
+    "monitoring/alertmanager.yml",
+    "monitoring/prometheus.yml.example",
+    "ha/garmin_alerts.yaml",
+)
+
+SELECT = re.compile(r"\b(?:from|join)\s+([a-z_][a-z0-9_]*)", re.IGNORECASE)
+
+
+def dashboards() -> dict[str, dict]:
+    return {
+        path.stem: json.loads(path.read_text(encoding="utf-8"))
+        for path in sorted(DASHBOARD_DIR.glob("*.json"))
+    }
+
+
+def panels(document: dict):
+    """Every panel, including the ones nested in rows (there are none, but be safe)."""
+    for panel in document.get("panels", []):
+        yield panel
+        yield from panels(panel)
+
+
+def targets(document: dict):
+    for panel in panels(document):
+        for target in panel.get("targets", []):
+            yield panel, target
+
+
+def sql_without_literals(sql: str) -> str:
+    """The SQL with string literals and comments removed, for identifier scanning."""
+    sql = re.sub(r"--[^\n]*", " ", sql)
+    return re.sub(r"'(?:[^']|'')*'", " ", sql)
+
+
+def relations(sql: str) -> set[str]:
+    return {name.lower() for name in SELECT.findall(sql_without_literals(sql))}
+
+
+class DashboardShapeTests(unittest.TestCase):
+    def test_the_three_dashboards_exist_with_the_fixed_identity(self):
+        documents = dashboards()
+        self.assertEqual(set(documents), EXPECTED_UIDS)
+        for name, document in documents.items():
+            with self.subTest(name):
+                self.assertEqual(document["uid"], name)
+                self.assertTrue(document["title"].startswith("Garmin"))
+                self.assertEqual(document["timezone"], "America/Los_Angeles")
+                self.assertIsInstance(document["schemaVersion"], int)
+                self.assertTrue(document["panels"])
+
+    def test_panel_ids_are_unique_within_a_dashboard(self):
+        for name, document in dashboards().items():
+            ids = [panel["id"] for panel in panels(document)]
+            with self.subTest(name):
+                self.assertEqual(len(ids), len(set(ids)), f"duplicate panel id in {name}")
+
+    def test_every_panel_has_a_title_a_type_and_the_garmin_datasource(self):
+        for name, document in dashboards().items():
+            for panel in panels(document):
+                with self.subTest(f"{name}/{panel.get('id')}"):
+                    self.assertTrue(panel.get("title"))
+                    self.assertIn(panel["type"], {"stat", "table", "timeseries"})
+                    self.assertEqual(panel["datasource"], DATASOURCE)
+
+    def test_every_target_runs_sql_on_the_garmin_datasource(self):
+        seen = 0
+        for name, document in dashboards().items():
+            for panel, target in targets(document):
+                seen += 1
+                with self.subTest(f"{name}/{panel['title']}/{target.get('refId')}"):
+                    self.assertEqual(target["datasource"], DATASOURCE)
+                    self.assertIn(target["format"], {"time_series", "table"})
+                    self.assertTrue(target.get("refId"))
+                    self.assertTrue(target.get("rawSql", "").strip())
+        self.assertGreaterEqual(seen, 18)
+
+    def test_time_series_panels_return_a_time_column(self):
+        for name, document in dashboards().items():
+            for panel, target in targets(document):
+                if panel["type"] != "timeseries":
+                    continue
+                with self.subTest(f"{name}/{panel['title']}"):
+                    self.assertIn("as time", target["rawSql"].lower())
+
+
+class DashboardSqlBoundaryTests(unittest.TestCase):
+    def test_no_panel_sql_uses_current_date(self):
+        """The Postgres server runs UTC; a panel must not ask it what day it is."""
+        for name, document in dashboards().items():
+            for panel, target in targets(document):
+                sql = target["rawSql"].lower()
+                with self.subTest(f"{name}/{panel['title']}"):
+                    self.assertNotIn("current_date", sql)
+                    self.assertNotIn("now()::date", sql)
+                    self.assertNotIn("now() ::date", sql)
+
+    def test_every_time_filter_converts_the_date_through_the_configured_zone(self):
+        """A bare date under $__timeFilter is UTC midnight, which is the day before."""
+        counted = 0
+        for name, document in dashboards().items():
+            for panel, target in targets(document):
+                if "$__timeFilter" not in target["rawSql"]:
+                    continue
+                counted += 1
+                with self.subTest(f"{name}/{panel['title']}"):
+                    self.assertIn("at time zone analysis_tz()", target["rawSql"])
+        self.assertGreaterEqual(counted, 7)
+
+    def test_the_sixty_day_panels_get_their_window_from_the_panel_not_the_sql(self):
+        for name, document in dashboards().items():
+            for panel in panels(document):
+                if not panel["title"].endswith("60 days"):
+                    continue
+                with self.subTest(f"{name}/{panel['title']}"):
+                    self.assertEqual(panel.get("timeFrom"), "60d")
+
+    def test_the_load_ratio_thresholds_come_from_the_config_table(self):
+        document = dashboards()["garmin-runs"]
+        panel = next(p for p in document["panels"] if p["title"] == "Load ratio (ACWR)")
+        sql = panel["targets"][0]["rawSql"]
+        self.assertIn("analysis_config", sql)
+        self.assertIn("readiness_acwr_yellow", sql)
+        self.assertIn("readiness_acwr_red", sql)
+
+    def test_no_hardcoded_acwr_threshold_number_anywhere(self):
+        def numbers(value):
+            if isinstance(value, bool) or value is None:
+                return
+            if isinstance(value, dict):
+                for item in value.values():
+                    yield from numbers(item)
+            elif isinstance(value, list):
+                for item in value:
+                    yield from numbers(item)
+            elif isinstance(value, (int, float)):
+                yield value
+
+        for name, document in dashboards().items():
+            with self.subTest(name):
+                self.assertEqual(
+                    [n for n in numbers(document) if n in (1.3, 1.5)], [],
+                    "the ACWR thresholds belong in analysis_config, not in the JSON",
+                )
+
+    def test_only_views_are_read(self):
+        documents = dashboards()
+        for name, document in documents.items():
+            allowed = VIEWS | TABLE_ALLOWED
+            if name == "garmin-run-detail":
+                allowed = allowed | DETAIL_ONLY
+            for panel, target in targets(document):
+                found = relations(target["rawSql"])
+                with self.subTest(f"{name}/{panel['title']}"):
+                    self.assertTrue(found, "no relation found in the SQL")
+                    self.assertEqual(found - allowed, set())
+
+    def test_the_base_tables_are_read_only_by_the_run_detail_dashboard(self):
+        for name, document in dashboards().items():
+            if name == "garmin-run-detail":
+                continue
+            for panel, target in targets(document):
+                with self.subTest(f"{name}/{panel['title']}"):
+                    self.assertEqual(relations(target["rawSql"]) & DETAIL_ONLY, set())
+
+
+class RunsDashboardTests(unittest.TestCase):
+    def setUp(self):
+        self.document = dashboards()["garmin-runs"]
+
+    def panel(self, title: str) -> dict:
+        return next(p for p in self.document["panels"] if p["title"] == title)
+
+    def test_the_recent_runs_table_reads_the_overview_view(self):
+        sql = self.panel("Recent runs")["targets"][0]["rawSql"]
+        self.assertEqual(relations(sql), {"runs_overview"})
+
+    def test_every_row_links_to_the_run_detail_dashboard_with_its_own_clock(self):
+        defaults = self.panel("Recent runs")["fieldConfig"]["defaults"]
+        url = defaults["links"][0]["url"]
+        self.assertTrue(url.startswith("/d/garmin-run-detail/"))
+        self.assertIn("var-activity_id=${__data.fields.activity_id}", url)
+        # The dashboard time range cannot know the run, so the link carries it.
+        self.assertIn("from=${__data.fields.from_ms}", url)
+        self.assertIn("to=${__data.fields.to_ms}", url)
+
+
+class RunDetailDashboardTests(unittest.TestCase):
+    def setUp(self):
+        self.document = dashboards()["garmin-run-detail"]
+
+    def test_it_has_one_activity_variable_that_lists_recent_runs(self):
+        variables = self.document["templating"]["list"]
+        self.assertEqual([v["name"] for v in variables], ["activity_id"])
+        variable = variables[0]
+        self.assertEqual(variable["type"], "query")
+        self.assertEqual(variable["datasource"], DATASOURCE)
+        self.assertFalse(variable["includeAll"])
+        sql = variable["query"]["query"]
+        self.assertIn("runs_overview", sql)
+        self.assertIn("__text", sql)
+        self.assertIn("__value", sql)
+
+    def test_every_panel_filters_on_the_variable(self):
+        for panel, target in targets(self.document):
+            with self.subTest(panel["title"]):
+                self.assertIn("$activity_id", target["rawSql"])
+
+
+class ProvisioningTests(unittest.TestCase):
+    def test_the_datasource_is_provisioned_without_a_password(self):
+        datasource = yamlmini.load(ROOT / "grafana/provisioning/datasources/garmin.yml")
+        self.assertEqual(datasource["apiVersion"], 1)
+        (entry,) = datasource["datasources"]
+        self.assertEqual(entry["uid"], "garmin-pg")
+        self.assertEqual(entry["type"], "grafana-postgresql-datasource")
+        self.assertEqual(entry["url"], "192.168.0.227:5433")
+        self.assertEqual(entry["user"], "grafana_ro")
+        self.assertIs(entry["editable"], False)
+        self.assertIs(entry["isDefault"], False)
+        self.assertEqual(entry["jsonData"]["database"], "garmin")
+        self.assertEqual(entry["jsonData"]["sslmode"], "disable")
+        self.assertNotIn("database", entry, "the top-level key is deprecated")
+        self.assertEqual(entry["secureJsonData"]["password"],
+                         "$GARMIN_GRAFANA_RO_PASSWORD")
+
+    def test_the_dashboard_provider_reads_the_mounted_path(self):
+        provider = yamlmini.load(ROOT / "grafana/provisioning/dashboards/garmin.yml")
+        (entry,) = provider["providers"]
+        self.assertEqual(entry["folder"], "Garmin")
+        self.assertIs(entry["allowUiUpdates"], False)
+        self.assertEqual(entry["options"]["path"], "/etc/grafana/dashboards")
+        self.assertIs(entry["options"]["foldersFromFilesStructure"], False)
+
+
+class AlertingConfigTests(unittest.TestCase):
+    def setUp(self):
+        self.config = yamlmini.load(ROOT / "monitoring/alertmanager.yml")
+
+    def test_the_webhook_url_comes_from_a_file_not_from_this_file(self):
+        (receiver,) = self.config["receivers"]
+        (webhook,) = receiver["webhook_configs"]
+        self.assertIn("url_file", webhook)
+        self.assertNotIn("url", webhook)
+        self.assertIs(webhook["send_resolved"], True)
+        self.assertTrue(webhook["url_file"].startswith("/etc/alertmanager/secrets/"))
+
+    def test_one_route_to_the_one_receiver_grouped_by_alertname(self):
+        route = self.config["route"]
+        names = [receiver["name"] for receiver in self.config["receivers"]]
+        self.assertIn(route["receiver"], names)
+        self.assertEqual(route["group_by"], ["alertname"])
+        self.assertNotIn("routes", route)
+
+    def test_the_repeat_interval_is_hours_not_minutes(self):
+        def minutes(text: str) -> int:
+            amount, unit = int(text[:-1]), text[-1]
+            return amount * {"s": 1, "m": 60, "h": 3600, "d": 86400}[unit] // 60
+
+        route = self.config["route"]
+        self.assertGreaterEqual(minutes(route["repeat_interval"]), 6 * 60)
+        self.assertLessEqual(minutes(route["group_interval"]), 5)
+
+    def test_the_prometheus_example_wires_the_alertmanager_and_the_rules(self):
+        config = yamlmini.load(ROOT / "monitoring/prometheus.yml.example")
+        managers = config["alerting"]["alertmanagers"]
+        targets = managers[0]["static_configs"][0]["targets"]
+        self.assertEqual(targets, ["alertmanager:9093"])
+        self.assertIn("/etc/prometheus/garmin-rules.yml", config["rule_files"])
+        jobs = {job["job_name"] for job in config["scrape_configs"]}
+        self.assertIn("garmin", jobs)
+
+
+class SecretTests(unittest.TestCase):
+    def test_no_secret_is_committed(self):
+        for name in PHASE5_FILES:
+            text = (ROOT / name).read_text(encoding="utf-8")
+            with self.subTest(name):
+                for match in re.finditer(r"(?im)^\s*(?:password|GF_ADMIN_PASSWORD)\s*:\s*(\S+)",
+                                         text):
+                    self.assertTrue(
+                        match.group(1).startswith("$"),
+                        f"{name}: a literal password is committed",
+                    )
+                self.assertIsNone(
+                    re.search(r"/api/webhook/[0-9a-zA-Z_-]{16,}", text),
+                    f"{name}: a real webhook id is committed",
+                )
+                self.assertNotIn("GARMIN_GRAFANA_RO_PASSWORD: ", text)
+
+    def test_the_ha_automation_id_is_a_placeholder(self):
+        automation = yamlmini.load(ROOT / "ha/garmin_alerts.yaml")
+        self.assertEqual(automation["trigger"][0]["webhook_id"],
+                         "REPLACE_WITH_WEBHOOK_ID")
+
+
+class MigrationTests(unittest.TestCase):
+    def test_the_overview_view_is_granted_to_grafana_ro(self):
+        sql = (ROOT / "migrations/007_runs_overview.sql").read_text(encoding="utf-8")
+        self.assertRegex(sql, r"create or replace view runs_overview as")
+        self.assertRegex(
+            sql, r"grant select on runs_overview to grafana_ro;",
+            "the dashboards read as grafana_ro; without the grant the panel is empty",
+        )
+        self.assertIn("comment on view runs_overview", sql)
+        for column in ("activity_id", "local_date", "distance_km", "avg_pace_s_per_km",
+                       "avg_hr_bpm", "activity_training_load", "drift_pct"):
+            self.assertIn(f"comment on column runs_overview.{column}", sql)
+
+
+if __name__ == "__main__":
+    unittest.main()

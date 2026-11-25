@@ -1,6 +1,6 @@
 # Garmin Runs & Sleep — Build Plan for Coding Agents
 
-**Owner:** Alex · **Host:** `.227` (Debian VM, Docker) · **Status:** v5, 2026-11-24 — Phases 0–3 built and verified on `.227`, merged on `main`; Phase 4 planned (`docs/PHASE4_PLAN.md`)
+**Owner:** Alex · **Host:** `.227` (Debian VM, Docker) · **Status:** v6, 2026-11-25 — Phases 0–4 built, verified on `.227` and merged on `main`; Phase 5 built (`docs/PHASE5_PLAN.md`), its `.244` steps not yet verified (`docs/PHASE5_VERIFY.md`)
 
 ## Goal
 
@@ -234,12 +234,40 @@ overall light = the worst of the three, plus `reasons text[]` in plain words
 the load ratio (as of the previous day) is under 1.3. Every threshold is a row in
 `analysis_config`.
 
-## Phase 5 — Grafana dashboards
+## Phase 5 — Grafana dashboards — built
 
-Add a Postgres datasource (`192.168.0.227:5433`, `grafana_ro`) to the existing Grafana on `.244`. Three dashboards, provisioned as JSON in `grafana/`:
-1. **This morning:** readiness light + reasons, last night's sleep vs baseline, HRV band chart (60 d), resting HR (60 d).
-2. **Runs:** weekly volume, load ratio, aerobic efficiency trend, table of recent runs with HR drift.
-3. **Run detail:** pick an activity → pace/HR/elevation over time, laps table.
+> Every panel and its SQL: `docs/PHASE5_PLAN.md` (approved 2026-11-25).
+> Verification, batch by batch: `docs/PHASE5_VERIFY.md`. The alert rules stay in
+> `monitoring/garmin-rules.yml`, the single source of truth — nothing here
+> re-creates them as Grafana alerts.
+
+Grafana on `.244` gets the Postgres datasource (`192.168.0.227:5433`, `grafana_ro`)
+and three dashboards, provisioned from files so an edit in the browser is discarded
+on the next scan:
+
+1. **This morning** (`garmin-morning`): readiness light with its reasons, last
+   night's sleep against the baseline, HRV 60 days with the baseline band as its two
+   edges, resting HR, sleep timing regularity.
+2. **Runs** (`garmin-runs`): weekly km outdoor/treadmill stacked, acute vs chronic
+   load with the "too little training" guard line, ACWR with both thresholds read
+   from `analysis_config` (never typed into the JSON), easy-run efficiency with its
+   rolling median, and a recent-runs table whose rows open the run detail over that
+   run's own clock.
+3. **Run detail** (`garmin-run-detail`): a run picker, summary, pace and HR over
+   time from `run_samples`, elevation, laps.
+
+`migrations/007_runs_overview.sql` adds the one view the runs table needed (`runs`
+joined to `run_hr_drift`, granted to `grafana_ro`), so no dashboard reads a base
+table except the run-detail panels and resting HR (`wellness_daily`, which no view
+exposes). No panel asks PostgreSQL what day it is: the server runs UTC, so the daily
+points are converted with `at time zone analysis_tz()` and the 60-day windows come
+from the panels.
+
+Alerts reach the phone: Alertmanager (`prom/alertmanager:v0.33.0`, `monitoring`
+network, no host port) groups by `alertname`, repeats every 12 h, sends resolutions,
+and posts to a Home Assistant webhook whose URL lives in a `url_file` on `.244`
+only; `ha/garmin_alerts.yaml` is the automation that calls
+`notify.mobile_app_alex_s_iphone`.
 
 Later: put Grafana behind Authentik OIDC (already on the rollout list).
 
