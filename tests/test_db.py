@@ -114,6 +114,10 @@ class FakeCursor:
         self._conn.executed.append((text, params))
         self._conn.statements.append(text)
         self.rowcount = self._conn.rowcounts.pop(0) if self._conn.rowcounts else 0
+        # A database where nobody holds the collector lock -- unless a test queued
+        # its own answer with ``conn.fetchone = [(False,)]``.
+        if "pg_try_advisory_lock" in text and not self._conn.fetchone:
+            self._conn.fetchone.append((True,))
 
     def fetchall(self):
         return self._conn.fetchall.pop(0) if self._conn.fetchall else []
@@ -157,6 +161,39 @@ class FakeConnection:
 
     def commit(self) -> None:
         self.commits += 1
+
+
+class CollectorLockTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.conn = FakeConnection()
+
+    def test_the_lock_is_session_level_and_never_waits(self):
+        self.assertTrue(db.try_lock(self.conn))
+        statement, params = self.conn.executed[-1]
+        self.assertIn("pg_try_advisory_lock", statement)
+        self.assertEqual(params, (db.COLLECTOR_LOCK_KEY,))
+        # Not pg_advisory_lock: that one would block behind a backfill.
+        self.assertNotIn("select pg_advisory_lock", statement)
+        self.assertEqual(self.conn.commits, 1)
+
+    def test_a_held_lock_reports_false(self):
+        self.conn.fetchone = [(False,)]
+        self.assertFalse(db.try_lock(self.conn))
+
+    def test_unlock_uses_the_same_key(self):
+        db.unlock(self.conn)
+        statement, params = self.conn.executed[-1]
+        self.assertIn("pg_advisory_unlock", statement)
+        self.assertEqual(params, (db.COLLECTOR_LOCK_KEY,))
+
+    def test_the_collector_key_differs_from_the_migration_key(self):
+        # migrate must be able to run while a cycle is fetching.
+        self.assertNotEqual(db.COLLECTOR_LOCK_KEY, db.ADVISORY_LOCK_KEY)
+
+    def test_both_keys_fit_in_a_postgres_bigint(self):
+        for key in (db.COLLECTOR_LOCK_KEY, db.ADVISORY_LOCK_KEY):
+            self.assertLess(key, 2**63)
+            self.assertGreater(key, 0)
 
 
 class DbTestCase(QuietLogs):
@@ -402,6 +439,17 @@ class NormalizeCommandTests(DbTestCase):
         self.assertEqual(code, 1)
         self.assertIn("failed=1", out)
         self.assertNotIn("set_last_success_at", calls)
+
+    def test_a_held_lock_makes_normalize_refuse(self):
+        # fetchone is consumed by the lock query first, so the refusal is what
+        # this run sees; no upsert may follow.
+        self.conn.fetchone = [(False,)]
+        code, out, calls = self.run_command(RunStats(files=2, rows=3))
+
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")                     # nothing to report
+        self.assertNotIn("run", calls)                # normalize never started
+        self.assertIn("pg_try_advisory_lock", " ".join(self.conn.statements))
 
     def test_all_and_since_ignore_the_watermark(self):
         _code, _out, calls = self.run_command(RunStats(), argv=["normalize", "--all"])

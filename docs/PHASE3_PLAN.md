@@ -1,6 +1,8 @@
 # Phase 3 plan — backfill, hourly scheduler, Prometheus metrics
 
-**Status:** proposed, awaiting approval. Nothing below is implemented yet.
+**Status:** approved 2026-11-24 and implemented (§11 records the answers and the
+three corrections that came with the approval). `docs/PHASE3_VERIFY.md` is the
+acceptance test.
 **Branch:** `phase-3-schedule` (base `62d3e29`, tree clean; no commits — Alex reviews the diff).
 **Scope:** `collector run` (one cycle), `collector backfill`, `collector serve` (the scheduler), metrics on `:9466`, alert rules, plus two Phase 2 leftovers.
 **Out of scope (Phases 4–6):** SQL views / derived metrics, Grafana dashboards, the morning briefing, alert *delivery* (no Alertmanager on `.244`).
@@ -33,13 +35,14 @@ Inputs read for this plan: `PLAN.md` (Phase 3 + Decisions), `docs/API_NOTES.md`,
 | `tests/test_backfill.py` | create | Walk order, 3-empty stop, `--to`, resumability, summary — with a fake sync and a temp `raw/`. |
 | `tests/test_metrics.py` | create | **Real `prometheus-client`** (`skipUnless`): exposition names/types/labels, `Counter`-vs-`Gauge` misuse, restore-by-`inc`, expiry gauge absent when unset. |
 | `tests/test_db_live.py` | create | **Real `psycopg` + real Postgres** (`skipUnless` + opt-in `GARMIN_TEST_PG=1`): throwaway database, the real `migrate()`, upsert/prune/state/latest-data, `date`/`timestamptz` round-trips under a non-UTC session. |
+| `tests/test_alerts.py` | create | The rules file as text (names, thresholds, the `garmin` job) plus the **48 h arithmetic**: normal morning, summer time, late evening, a whole missing day — the cases that decide whether `GarminWatchNotSyncing` is quiet or noise. |
 | `collector/__main__.py` | change | `run`, `backfill`, `serve` subcommands. All three import `db`/`metrics` **inside** the handler, so `python3 -m unittest` still needs nothing installed. |
 | `collector/sync.py` | change | §8: drop the per-day sleep block (`sync.py:567-585`) and `_decide_day` (`sync.py:279`); add an optional `should_stop` hook checked between files. |
 | `collector/normalize.py` | change | Same optional `should_stop` hook, checked between source files. |
 | `collector/db.py` | change | `read_state()` / `write_state()`, `latest_data_epochs()`. |
 | `collector/config.py` | change | `api_key_expires: date \| None` from `GARMIN_API_KEY_EXPIRES`; `metrics_port` from `METRICS_PORT` (default 9466). |
 | `docker-compose.yml` | change | §6. |
-| `requirements.txt` | change | `prometheus-client==0.21.0` (exact pin; a wrong pin fails at `docker compose build`, step 1 of the verify doc). |
+| `requirements.txt` | change | `prometheus-client==0.26.0` (exact pin; a wrong pin fails at `docker compose build`, step 1 of the verify doc). |
 | `.env.example` | change | `GARMIN_API_KEY_EXPIRES=` (empty) and `METRICS_PORT=9466`. |
 | `tests/test_sync.py` | change | Drop the per-day-sleep expectations: `FakeClient.sleep_day` (249-251), `test_per_day_sleep_and_runs_still_follow_the_window` (451-465), the `sleep/` entry in the tree helper (146), and `sleep_day` in the stub-wiring list (1083). |
 | `docs/PHASE2_VERIFY.md` | change | §8: 5432 → 5433 on the host side (4 places). |
@@ -486,6 +489,7 @@ that depends on a third-party library is also tested against the real library**,
 | **`prometheus-client` real API**: exact exposition names/types/labels via `generate_latest`, a private `CollectorRegistry` per test (so no duplicate-registration), `Counter` vs `Gauge` misuse would fail here and not with a fake, restore-by-`inc` continuity, `GARMIN_API_KEY_EXPIRES` unset ⇒ name absent, `NULL` ⇒ series untouched | `tests/test_metrics.py` | **skips** | **must run** |
 | **`psycopg` + Postgres real**: `migrate()` over `migrations/*.sql` on a throwaway `garmin_test_<id>` database, upsert/prune/state round-trip, `latest_data_epochs` under a non-UTC session (`SET TIME ZONE 'Asia/Kolkata'`), `date`/`timestamptz` types coming back as Python objects | `tests/test_db_live.py`, gated on `GARMIN_TEST_PG=1` | **skips** | **must run** |
 | **`fitdecode` real**: laps, samples, scales | `tests/test_fit.py` (Phase 2) | skips | runs |
+| the rules file: names, thresholds, the `garmin` job, and the 48 h arithmetic | `tests/test_alerts.py` | runs | runs |
 
 ```bash
 # offline
@@ -538,37 +542,70 @@ if D1 says yes, the backfill empty-month rule, and the per-day-sleep removal.
 
 ---
 
-## 11. Questions
+## 11. Answers (approved 2026-11-24)
 
-* **D1 — how to label a DB-down cycle.** If `collector_state` cannot be read at step 1, nothing
-  ran. Plan as written: log it, leave both timestamps untouched (so `GarminCollectorStale`
-  fires) and retry next slot. The alternative is a third label value
-  `stage="state"` on `garmin_run_failures_total`, which makes the cause visible in Grafana but
-  deviates from your two-value table. **Recommend `stage="state"`** — an outage that updates
-  nothing looks exactly like a wedged process.
-* **D2 — contained failures vs "fully successful".** Your table defines
-  `garmin_last_run_success_timestamp_seconds` as the last *fully* successful cycle, and the exit
-  code as `0` only then. With one permanently-4xx file (`failed>0` every hour) that gauge never
-  advances and `GarminCollectorStale` pages forever. **Recommend** keeping the spec-literal
-  definition **and** adding the `GarminFilesFailing` warning rule, so the actual cause is named
-  before the 6 h critical. The alternative: treat contained file failures as success for the
-  timestamp (pipeline works, data incomplete) and rely on `garmin_files_failed_total` alone.
-  Say which.
-* **D3 — `GarminClient.sleep_day`.** After §8.2 the wrapper is unused. **Recommend keeping** it
-  (three lines, no behaviour, handy for a one-off) rather than also editing `garmin/client.py`
-  and its stub wiring in this phase.
-* **D4 — five rules instead of four.** `GarminFilesFailing` is an addition (see D2). Keep it, or
-  exactly your four?
-* **D5 — `GARMIN_API_KEY_EXPIRES` unset.** Then `garmin_api_key_expiry_timestamp_seconds` does
-  not exist and `GarminApiKeyExpiring` can never fire. **Recommend** leaving it silent
-  (documented, and `.env.example` ships the variable empty with a comment) instead of adding a
-  "key expiry unknown" warning that would fire forever for anyone without the date at hand.
-* **D6 — `docs/PHASE1_VERIFY.md`.** Its `ls raw/sleep | tail -3` check goes stale with §8.2.
-  Update those two lines now (recommended), or leave Phase 1's doc as the historical record?
-* **D7 — `prometheus-client==0.21.0`** is the pin I can vouch for; `docker compose build` is
-  verify step 1 and fails loudly if it does not exist. Different pin?
+| # | Question | Answer |
+|---|---|---|
+| D1 | Label for a DB-down cycle | **`stage="state"`** — `garmin_run_failures_total` carries three label values, so a dead database is not mistaken for a wedged cycle. |
+| D2 | Contained failures vs "fully successful" | **The alternative.** `garmin_last_run_success_timestamp_seconds` marks the end of a cycle with **no fatal error in any stage**; contained `failed>0` still counts as success for that gauge. The **exit code stays 1** when `failed>0`. `GarminFilesFailing` (D4) is the signal for per-file problems. |
+| D3 | `GarminClient.sleep_day` | Kept: the endpoint wrapper stays, only the call from `sync` is gone. |
+| D5 | `GARMIN_API_KEY_EXPIRES` unset | Silent: the gauge is not registered at all, so `GarminApiKeyExpiring` cannot fire. |
+| D6 | `docs/PHASE1_VERIFY.md` | Updated in this phase (the `ls raw/sleep` example and the per-day rule paragraph). |
+| D7 | Dependency pin | `prometheus-client==0.26.0`. |
 
----
+### The advisory lock (approved 2026-11-24, after the plan)
+
+`run`, `backfill` and `normalize` take a **session-level `pg_try_advisory_lock`**
+(`db.COLLECTOR_LOCK_KEY`, a fixed int64, distinct from `migrate`'s key) and hold it
+for their whole duration. Never `pg_advisory_lock`: both callers want an immediate
+answer, not a queue.
+
+| Caller | Lock held by someone else |
+|---|---|
+| `serve` | skip the slot, log `serve: skipped HH:17 (another collector job holds the lock)`, count it in `garmin_slots_skipped_total` — **not** in `garmin_run_failures_total` (a skip is not a failure), and no attempt/duration/success gauge is touched |
+| `run` / `backfill` / `normalize` | exit 1 at once: `another collector job is running (scheduler or backfill); try again later` |
+| `migrate` | not taken at all: it has `ADVISORY_LOCK_KEY`, so a migration can run while a cycle is fetching |
+
+Session-level means the lock dies with the connection: a `docker compose kill`ed
+backfill cannot wedge the scheduler. Covered by `tests/test_db_live.py` (two real
+connections competing, plus "closing the first releases it"), by `test_runcycle` /
+`test_backfill` for the skip-or-refuse split, and by `docs/PHASE3_VERIFY.md` §5b
+(two shells, one running backfill).
+
+### The `.244` facts (corrected 2026-11-24)
+
+The `./prometheus` directory is bind-mounted as a whole, so **no compose change**
+and no new volume line: the rules file is `scp`-ed to
+`/opt/docker/monitoring/prometheus/garmin-rules.yml`, seen as
+`/etc/prometheus/garmin-rules.yml`. Container name `prometheus`; host **9091** →
+container 9090. Validate with `docker exec prometheus promtool check config
+/etc/prometheus/prometheus.yml`, reload with
+`curl -X POST http://localhost:9091/-/reload` (`--web.enable-lifecycle` is set).
+Never `docker cp`. `tests/test_alerts.py` pins these strings so the doc cannot
+drift back to `kill -HUP 1`.
+
+### The approval's three corrections
+
+Three corrections from the approval, all implemented:
+
+1. **`GarminWatchNotSyncing` uses 48 h, not 36 h.** `kind="sleep"` is a
+   `calendarDate` pinned to UTC midnight — 16:00 the previous day in Pacific time —
+   so on a normal 07:00 the newest night reads as 39 h old and a 36 h threshold
+   would fire every morning. 48 h is quiet at 39 h and still fires on the second
+   missed night (63 h). `tests/test_alerts.py` pins the arithmetic: normal morning,
+   the old 36 h behaviour, two missed nights, summer time, and a whole missing day.
+2. **`.244` specifics.** Prometheus is published on host port **9091** (9090 is
+   Cockpit); the rules file is **bind-mounted** from
+   `/opt/docker/monitoring/prometheus/garmin-rules.yml` (never `docker cp`, which
+   loses the file when the container is recreated); the reload is
+   `docker compose exec prometheus kill -HUP 1`. `docs/PHASE3_VERIFY.md` §7 says so,
+   and the volume line there is marked as needing the real
+   `docker-compose.yml` service block.
+3. **Skips in the container.** "Zero skips" is impossible:
+   `tests.test_fit.FitAvailabilityTests` skips *by design* when `fitdecode` is
+   installed. The rule is: exactly **one** skip is allowed, and
+   `docs/PHASE3_VERIFY.md` §11 checks it explicitly (`grep -c "skipped '"` must be
+   1, and it must be that test).
 
 ## 12. What I cannot verify
 

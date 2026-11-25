@@ -40,8 +40,13 @@ Expected, per request, one line on stderr:
 ```
 2026-11-22T09:14:03-0800 INFO    GET /sleep-service/sleep/dailySleepSummariesByDate 200 412ms
 2026-11-22T09:14:05-0800 INFO    write sleep_summaries/2026-11.json (49611 B, missing)
-2026-11-22T09:14:07-0800 INFO    skip sleep/2026-11-20.json (exists)
+2026-11-22T09:14:07-0800 INFO    write activities/2026-11.json (8812 B, missing)
 ```
+
+There is no per-day sleep file any more: since Phase 3 `sync` does not call the
+single-day sleep endpoint at all (54 nights on `.227` showed it is identical to
+the summaries entry for the same date). Any `raw/sleep/<date>.json` written by an
+older version is left alone and still wins in `normalize`.
 
 and exactly one summary line on stdout:
 
@@ -72,7 +77,7 @@ ls raw/sleep_summaries            # 2026-11.json -- one file per month, nothing 
 |---|---|
 | `raw/<endpoint>/<YYYY-MM>.json` | one range response per calendar month (`sleep_summaries`, `hrv_summaries`, `body_battery`, `daily_summaries`, `stress`). `stress/<YYYY-MM>.json` is merged from two requests — the 1st..15th and the 16th..month end — because that endpoint rejects ranges over 28 days |
 | `raw/activities/<YYYY-MM>.json` | the whole activity list for that month |
-| `raw/sleep/<date>.json` | the single-day `dailySleep` response |
+| `raw/sleep/<date>.json` | **legacy** single-day `dailySleep` responses from before Phase 3 — no longer fetched, still read by `normalize` |
 | `raw/activity/<id>.json` | one run's detail |
 | `raw/fit/<id>.fit` | one run's FIT, already unzipped |
 
@@ -129,8 +134,8 @@ docker compose run --rm collector sync --since 2026-10-01 --until 2026-10-31 2>&
 grep -c 'skip sleep_summaries/2026-10.json (exists)' sync5.log    # 1
 ```
 
-Per-day files (`raw/sleep/<date>.json`) follow the simpler rule for their single
-date: missing, `--force`, or inside `REFRESH_DAYS`. Per-run files
+Per-day sleep files were dropped in Phase 3 (see `docs/API_NOTES.md`); the
+`REFRESH_DAYS` rule now applies to the month grid only. Per-run files
 (`raw/activity/<id>.json`, `raw/fit/<id>.fit`) are immutable: they are skipped
 even inside the recent window, and only `--force` replaces them. Runs get detail
 and FIT only when the run's own date is inside `[since, until]`.

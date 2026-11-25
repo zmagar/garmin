@@ -51,16 +51,16 @@ Expected: `db` is `running (healthy)`; `collector` is not started (it is a
 one-shot jobs container, `restart: "no"`).
 
 ```bash
-ss -ltn | grep 5432
+ss -ltn | grep 5433
 ```
 
 Expected, exactly this shape:
 
 ```
-LISTEN 0  200  192.168.0.227:5432  0.0.0.0:*
+LISTEN 0  200  192.168.0.227:5433  0.0.0.0:*
 ```
 
-**`0.0.0.0:5432` or `*:5432` is a failure** — that would expose the database to
+**`0.0.0.0:5433` or `*:5433` is a failure** — that would expose the database to
 every network the host is on. The compose file publishes on the LAN address
 only, so `docker compose up` refuses to start on a host that does not own
 `192.168.0.227`.
@@ -257,7 +257,7 @@ Both should be `0`. A night without data is a row of NULLs at most, never zeros.
 From the Grafana host, as `grafana_ro`:
 
 ```bash
-PGPASSWORD='the GRAFANA_RO_PASSWORD' psql -h 192.168.0.227 -U grafana_ro garmin -c "select count(*) from runs;"
+PGPASSWORD='the GRAFANA_RO_PASSWORD' psql -h 192.168.0.227 -p 5433 -U grafana_ro garmin -c "select count(*) from runs;"
 ```
 
 ```
@@ -267,7 +267,7 @@ PGPASSWORD='the GRAFANA_RO_PASSWORD' psql -h 192.168.0.227 -U grafana_ro garmin 
 ```
 
 ```bash
-PGPASSWORD='the GRAFANA_RO_PASSWORD' psql -h 192.168.0.227 -U grafana_ro garmin -c "delete from runs;"
+PGPASSWORD='the GRAFANA_RO_PASSWORD' psql -h 192.168.0.227 -p 5433 -U grafana_ro garmin -c "delete from runs;"
 ```
 
 **Must fail** with:
@@ -281,7 +281,7 @@ readable without another grant. Check with a throwaway table (as the owner):
 
 ```bash
 docker compose exec db psql -U garmin -c 'create table scratch_probe(id int);'
-PGPASSWORD='…' psql -h 192.168.0.227 -U grafana_ro garmin -c 'select count(*) from scratch_probe;'   # works
+PGPASSWORD='…' psql -h 192.168.0.227 -p 5433 -U grafana_ro garmin -c 'select count(*) from scratch_probe;'   # works
 docker compose exec db psql -U garmin -c 'drop table scratch_probe;'
 ```
 
@@ -388,10 +388,15 @@ python3 -m unittest
 ```
 
 ```
-Ran 160 tests in 0.08s
+Ran 285 tests in 0.05s
 
-OK (skipped=7)
+OK (skipped=37)
 ```
+
+(Phase 2's own numbers were 160 tests / 7 skips; Phase 3 added the scheduler,
+metrics and live-database suites. `docs/PHASE3_VERIFY.md` §11 is the current
+test procedure — including the rule that only **one** test may skip inside the
+container.)
 
 The 7 skips are the FIT tests: they need `fitdecode`, which is only installed in
 the image. **Run the suite inside the container as well** — there the FIT tests
@@ -402,7 +407,7 @@ docker compose run --rm -v "$PWD/tests:/app/tests:ro" --entrypoint python collec
 ```
 
 ```
-Ran 160 tests in 0.21s
+Ran 285 tests in 0.21s
 
 OK
 ```

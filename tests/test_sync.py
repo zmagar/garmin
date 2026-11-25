@@ -139,11 +139,9 @@ def tree(root: Path) -> list[str]:
 
 
 def grid_files(paths: list[str]) -> list[str]:
-    """Only the month-grid files, without per-day sleep, run detail or FIT."""
+    """Only the month-grid files, without run detail or FIT."""
     return [
-        path
-        for path in paths
-        if not path.startswith(("sleep/", "activity/", "fit/"))
+        path for path in paths if not path.startswith(("activity/", "fit/"))
     ]
 
 
@@ -245,10 +243,6 @@ class FakeClient:
             # The real endpoint answers with one entry per day, never a dict.
             return day_rows(start, end)
         return self._answer("stress", start=start, end=end)
-
-    def sleep_day(self, day: date) -> object:
-        self._record("sleep_day", day)
-        return self._answer("sleep_day", day=day)
 
     # -- activities --------------------------------------------------------
 
@@ -448,7 +442,7 @@ class FileGridTests(SyncTestCase):
                 len([window for window in windows if window[0] == "activities"]), 1
             )
 
-    def test_per_day_sleep_and_runs_still_follow_the_window(self):
+    def test_runs_still_follow_the_window(self):
         self.client.activity_rows = [
             run_row(101, PAST_START + timedelta(days=1)),
             run_row(102, PAST_LATE),
@@ -457,13 +451,6 @@ class FileGridTests(SyncTestCase):
         since = PAST_START + timedelta(days=16)
         stats = self.sync(since, PAST_LATE)
 
-        self.assertEqual(
-            [path for path in tree(self.raw) if path.startswith("sleep/")],
-            [
-                f"sleep/{since + timedelta(days=offset)}.json"
-                for offset in range(4)
-            ],
-        )
         # Only the run inside [since, until] is downloaded.
         self.assertEqual(
             [path for path in tree(self.raw) if path.startswith("fit/")],
@@ -476,6 +463,19 @@ class FileGridTests(SyncTestCase):
 
         # The month file itself still holds every row of the month.
         self.assertEqual(len(read_json(self.raw / "activities" / PAST_FILE)), 3)
+
+    def test_per_day_sleep_is_no_longer_fetched(self):
+        # Phase 3: the single-day response was identical to the summaries entry
+        # on all 54 nights checked on .227, so sync stops asking for it. The
+        # month-grid sleep summaries are still fetched (below).
+        self.sync(PAST_START, PAST_START + timedelta(days=3))
+
+        self.assertEqual(
+            [path for path in tree(self.raw) if path.startswith("sleep/")], []
+        )
+        self.assertNotIn("sleep_day", self.client.operations())
+        self.assertEqual(self.client.operations().count("sleep_summaries"), 1)
+        self.assertTrue((self.raw / "sleep_summaries" / PAST_FILE).exists())
 
     def test_activity_pages_are_concatenated_into_one_month_file(self):
         self.client.activity_rows = [
@@ -1080,7 +1080,7 @@ class ClientTests(ClientTestCase):
 
     def test_a_full_sync_leaks_no_secret_into_the_log(self):
         raw = make_raw_dir(self)
-        for operation in (*RANGE_OPS, "sleep_day"):
+        for operation in RANGE_OPS:
             self.server.answer(operation, {"day": "stub"})
         # stress answers with a day array, and is asked twice per month.
         self.server.answer(

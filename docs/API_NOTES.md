@@ -16,7 +16,7 @@ Raw samples: `~/garmin-phase0/samples/` on `.227` (git-ignored; copy into `sampl
 | Sample | Endpoint | Notes |
 |---|---|---|
 | profile | `/userprofile-service/userprofile/settings` | |
-| sleep (one day) | `/sleep-service/sleep/dailySleep?date=` | **Flat object**, not wrapped in `dailySleepDTO` |
+| sleep (one day) | `/sleep-service/sleep/dailySleep?date=` | **Flat object**, not wrapped in `dailySleepDTO`. **Not fetched since Phase 3**: on 54 nights on `.227` the response was identical to the `dailySleepSummariesByDate` entry for the same date, field for field, so the summaries are the only sleep source. The endpoint still works if a single night is ever needed |
 | sleep summaries | `/sleep-service/sleep/dailySleepSummariesByDate?startDate=&endDate=` | ~3.8 KB/day. **Confirmed:** each entry carries the same fields as the single-day call (45 shared fields, values identical on the night compared in Phase 2), plus `breathingDisruptionSeverity`, `dailyNapDTOS`, `kidSleepNote` |
 | hrv (one day) | `/hrv-service/hrv/{date}` | `hrvSummary` + `hrvReadings` (overnight samples) |
 | hrv summaries | `/hrv-service/hrv/daily/{start}/{end}` | **Wrapper object** `{"hrvSummaries": [...], "userProfilePk": N}` — one entry per day |
@@ -145,6 +145,10 @@ facts `collector/parse.py` relies on, checked field by field.
   shape: of 48 keys, **45 are shared and identical** on the one night present in
   both samples (2026-11-08). The summary entry adds `breathingDisruptionSeverity`,
   `dailyNapDTOS`, `kidSleepNote`.
+- On `.227` that was checked over **54 nights of real data in Phase 3: 0
+  differing fields**. That is why `sync` stopped downloading the per-day sleep
+  endpoint; `raw/sleep/` is read-only legacy, and `normalize` still prefers any
+  file already there.
 - Overall score path: `sleepScores.overall.value` (+ `.qualifierKey`). Present on
   2-year-old nights too.
 - A night without data is an object with every field null, `calendarDate`

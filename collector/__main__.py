@@ -3,6 +3,9 @@
     python -m collector sync --since YYYY-MM-DD      # Garmin API -> raw/
     python -m collector migrate                      # apply migrations/*.sql
     python -m collector normalize [--since D | --all]  # raw/ -> Postgres
+    python -m collector run                          # one cycle: sync + normalize
+    python -m collector backfill [--to YYYY-MM]      # month by month, newest first
+    python -m collector serve                        # hourly cycles + /metrics
 
 Logs go to stderr, one line per HTTP request plus one line per stored/skipped
 file. The single machine-readable summary line goes to stdout, so
@@ -20,10 +23,12 @@ page from Garmin cannot flood the log.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import logging
 import os
 import sys
 from datetime import date
+from typing import Any
 
 from garmin.client import (
     AuthError,
@@ -34,6 +39,7 @@ from garmin.client import (
 from garmin_personal_api import GarminPersonalApiError
 
 from .config import ConfigError, DbSettings, Settings, raw_dir_from_env
+from .backfill import month_bounds
 from .sync import SyncError, one_line, sync
 
 __all__ = ["main"]
@@ -51,6 +57,18 @@ def _iso_date(value: str) -> date:
         raise argparse.ArgumentTypeError(
             f"{value!r} is not a date in YYYY-MM-DD form"
         ) from None
+
+
+def _iso_month(value: str) -> str:
+    try:
+        first, last = month_bounds(value)
+    except (ValueError, TypeError):
+        raise argparse.ArgumentTypeError(
+            f"{value!r} is not a month in YYYY-MM form"
+        ) from None
+    if last < first:  # pragma: no cover - defensive
+        raise argparse.ArgumentTypeError(f"{value!r} is not a valid month")
+    return value
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -120,6 +138,44 @@ def _build_parser() -> argparse.ArgumentParser:
         "--all",
         action="store_true",
         help="re-read every file, ignoring the last-run watermark",
+    )
+
+    subparsers.add_parser(
+        "run",
+        help="one cycle: sync the automatic window, then normalize",
+        description=(
+            "Fetch from min(today - 2 days, last successful sync - 1 day), never "
+            "more than 62 days back, then load raw/ incrementally. This is what "
+            "`serve` runs every hour; run it by hand after an outage."
+        ),
+    )
+
+    backfill_parser = subparsers.add_parser(
+        "backfill",
+        help="walk the months newest -> oldest, then normalize",
+        description=(
+            "Fetch one month at a time, starting with the month before the "
+            "current one, and stop after 3 consecutive empty months or at --to. "
+            "Re-running continues where an interrupted run stopped: month files "
+            "already on disk are skipped."
+        ),
+    )
+    backfill_parser.add_argument(
+        "--to",
+        type=_iso_month,
+        default=None,
+        metavar="YYYY-MM",
+        help="oldest month to process (inclusive)",
+    )
+
+    subparsers.add_parser(
+        "serve",
+        help="run a cycle at startup and then hourly at :17, serving /metrics",
+        description=(
+            "Long-running scheduler: one cycle at startup, then every hour at "
+            "minute 17 local time, plus Prometheus metrics on METRICS_PORT. "
+            "SIGTERM ends the current cycle cleanly and exits."
+        ),
     )
 
     return parser
@@ -239,6 +295,7 @@ def _run_migrate(args: argparse.Namespace) -> int:
 def _run_normalize(args: argparse.Namespace) -> int:
     from . import db
     from .normalize import run as run_normalize
+    from .runcycle import BUSY_MESSAGE
 
     db_settings = DbSettings.from_env()
     raw_dir = raw_dir_from_env()
@@ -252,6 +309,11 @@ def _run_normalize(args: argparse.Namespace) -> int:
     )
     try:
         with db.connect(db_settings) as conn:
+            if not db.try_lock(conn):
+                # Same lock the scheduler and run/backfill take: two writers into
+                # the same tables is exactly what it exists to prevent.
+                log.error("normalize: %s", BUSY_MESSAGE)
+                return 1
             sink = db.DbSink(conn)
             # The watermark is this run's start time, not its end: a file that
             # lands while we are running is picked up by the next run.
@@ -281,6 +343,175 @@ def _run_normalize(args: argparse.Namespace) -> int:
     return 0
 
 
+def _metrics_or_none() -> tuple[Any, int]:
+    """Build ``Metrics``; on a missing library, report it the way sync errors are."""
+    from .metrics import Metrics, MetricsUnavailable
+
+    try:
+        settings = Settings.from_env()
+    except ConfigError as exc:
+        print(f"error: {exc}", file=sys.stderr, flush=True)
+        return None, 1
+    try:
+        return Metrics(api_key_expires=settings.api_key_expires), 0
+    except MetricsUnavailable as exc:
+        log.error("%s", one_line(exc, FATAL_ERROR_LIMIT))
+        return None, 1
+
+
+def _run_once(args: argparse.Namespace) -> int:
+    """``collector run``: one sync + normalize cycle, by hand."""
+    from . import db
+    from .runcycle import run_cycle
+
+    settings = Settings.from_env()
+    db_settings = DbSettings.from_env()
+    metrics, code = _metrics_or_none()
+    if metrics is None:
+        return code
+
+    log.info("run: target %s raw=%s", db_settings.describe(), settings.raw_dir)
+    try:
+        with db.connect(db_settings) as conn:
+            store = db.DbStateStore(conn)
+            metrics.restore(store.read().counters)
+            result = run_cycle(settings=settings, metrics=metrics, store_factory=_fixed_store(store))
+    except _database_failures() as exc:
+        metrics.count_failure("state")
+        log.error("run failed: %s", one_line(exc, FATAL_ERROR_LIMIT))
+        return 1
+
+    print(result.line(), flush=True)
+    if result.error:
+        log.error("run: %s", result.error)
+    return result.exit_code
+
+
+@contextlib.contextmanager
+def _fixed_store(store: Any):
+    """A store factory that reuses an already-open connection (the manual path)."""
+    yield store
+
+
+def _run_backfill(args: argparse.Namespace) -> int:
+    """``collector backfill``: months newest -> oldest, then one normalize."""
+    from . import db
+    from .backfill import backfill
+
+    settings = Settings.from_env()
+    db_settings = DbSettings.from_env()
+    metrics, code = _metrics_or_none()
+    if metrics is None:
+        return code
+
+    log.info(
+        "backfill: target %s raw=%s to=%s",
+        db_settings.describe(),
+        settings.raw_dir,
+        args.to,
+    )
+    try:
+        with db.connect(db_settings) as conn:
+            store = db.DbStateStore(conn)
+            metrics.restore(store.read().counters)
+            result = backfill(
+                settings=settings,
+                store=store,
+                metrics=metrics,
+                to=args.to,
+            )
+            # The walk incremented api_requests/files_failed; persist them while
+            # the connection is still open, so a restart cannot silently lose
+            # them (`run`/`serve` write the mirrors back; backfill must too).
+            db.write_state(conn, counters=metrics.snapshot())
+    except _database_failures() as exc:
+        log.error("backfill failed: %s", one_line(exc, FATAL_ERROR_LIMIT))
+        return 1
+
+    print(result.line(), flush=True)
+    return result.exit_code
+
+
+def _run_serve(args: argparse.Namespace) -> int:
+    """``collector serve``: startup cycle, then hourly at :17, plus /metrics."""
+    import signal
+    import threading
+
+    from . import db
+    from .runcycle import POLICY_SKIP, local_now, run_cycle
+    from .serve import serve
+
+    settings = Settings.from_env()
+    db_settings = DbSettings.from_env()
+    metrics, code = _metrics_or_none()
+    if metrics is None:
+        return code
+
+    try:
+        with db.connect(db_settings) as conn:
+            metrics.restore(db.read_state(conn).counters)
+    except _database_failures() as exc:
+        log.warning(
+            "serve: cannot read collector_state yet (%s); counters start at 0",
+            one_line(exc, FATAL_ERROR_LIMIT),
+        )
+    try:
+        metrics.start_server(settings.metrics_port)
+    except OSError as exc:
+        log.error(
+            "serve: cannot serve metrics on :%d: %s",
+            settings.metrics_port,
+            one_line(exc, FATAL_ERROR_LIMIT),
+        )
+        return 1
+
+    def persist_counters() -> None:
+        """Write the counter mirrors between cycles (skips, shutdown)."""
+        try:
+            with db.connect(db_settings) as conn:
+                db.write_state(conn, counters=metrics.snapshot())
+        except _database_failures() as exc:
+            log.warning(
+                "serve: cannot persist the counter mirrors: %s",
+                one_line(exc, FATAL_ERROR_LIMIT),
+            )
+
+    def note_skips(count: int) -> None:
+        metrics.count_slots_skipped(count)
+        persist_counters()
+
+    stop = threading.Event()
+
+    def _handle(signum: int, _frame: object) -> None:
+        log.info("serve: signal %d, finishing the current step", signum)
+        stop.set()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, _handle)
+
+    log.info(
+        "serve: target %s raw=%s metrics=:%d",
+        db_settings.describe(),
+        settings.raw_dir,
+        settings.metrics_port,
+    )
+    serve(
+        cycle=lambda: run_cycle(
+            settings=settings,
+            metrics=metrics,
+            should_stop=stop.is_set,
+            # A held lock means "skip this slot", not "this cycle failed".
+            busy_policy=POLICY_SKIP,
+        ),
+        clock=local_now,
+        stop_event=stop,
+        on_skipped=note_skips,
+    )
+    # A skipped slot and the last cycle's counters are only in memory until now.
+    persist_counters()
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -293,6 +524,12 @@ def main(argv: list[str] | None = None) -> int:
             return _run_migrate(args)
         if args.command == "normalize":
             return _run_normalize(args)
+        if args.command == "run":
+            return _run_once(args)
+        if args.command == "backfill":
+            return _run_backfill(args)
+        if args.command == "serve":
+            return _run_serve(args)
     except ConfigError as exc:
         print(f"error: {exc}", file=sys.stderr, flush=True)
         return 1

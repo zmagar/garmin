@@ -21,6 +21,7 @@ DEFAULT_MAX_ATTEMPTS = 5
 DEFAULT_TIMEOUT_S = 30.0
 DEFAULT_PAGE_LIMIT = 20
 DEFAULT_REFRESH_DAYS = 2
+DEFAULT_METRICS_PORT = 9466
 
 #: Postgres defaults match the `db` service in docker-compose.yml. psycopg reads
 #: the same PG* names itself, but they are resolved here so `migrate` can print
@@ -34,6 +35,17 @@ DEFAULT_CONNECT_TIMEOUT_S = 10
 
 class ConfigError(RuntimeError):
     """A required setting is missing or a value is out of range."""
+
+
+def _iso_date_setting(env: Mapping[str, str], name: str) -> date | None:
+    """Read an optional ``YYYY-MM-DD`` setting; empty or absent means ``None``."""
+    raw = str(env.get(name) or "").strip()
+    if not raw:
+        return None
+    try:
+        return date.fromisoformat(raw)
+    except ValueError:
+        raise ConfigError(f"{name}={raw!r} is not a date in YYYY-MM-DD form") from None
 
 
 def raw_dir_from_env(environ: Mapping[str, str] | None = None) -> Path:
@@ -80,6 +92,12 @@ class Settings:
     page_limit: int
     refresh_days: int
     today: date
+    #: ``GARMIN_API_KEY_EXPIRES=YYYY-MM-DD``. The API never reports the key's
+    #: expiry, so it is configured by hand; ``None`` means "not configured",
+    #: which leaves the expiry gauge out of ``/metrics`` entirely.
+    api_key_expires: date | None = None
+    #: ``METRICS_PORT`` -- where ``collector serve`` publishes ``/metrics``.
+    metrics_port: int = DEFAULT_METRICS_PORT
 
     @classmethod
     def from_env(
@@ -121,6 +139,10 @@ class Settings:
                 env, "REFRESH_DAYS", DEFAULT_REFRESH_DAYS, int, minimum=0
             ),
             today=today or date.today(),
+            api_key_expires=_iso_date_setting(env, "GARMIN_API_KEY_EXPIRES"),
+            metrics_port=_number(
+                env, "METRICS_PORT", DEFAULT_METRICS_PORT, int, minimum=1, maximum=65535
+            ),
         )
 
 

@@ -38,7 +38,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -199,7 +199,8 @@ class RunStats:
     them, ``changed`` the rows the database actually inserted or updated (0 on a
     second identical run), ``removed`` the stale rows pruned before an upsert and
     ``failed`` the files that could not be read or parsed. A failed file never
-    aborts the run.
+    aborts the run. ``stopped`` records that a shutdown request ended the walk
+    early (the files already written stay written; they are atomic).
     """
 
     files: int = 0
@@ -207,6 +208,7 @@ class RunStats:
     failed: int = 0
     changed: int = 0
     removed: int = 0
+    stopped: bool = False
 
     def line(self) -> str:
         """The one machine-readable summary line."""
@@ -344,6 +346,16 @@ def _write(
     )
 
 
+def _stop_requested(should_stop: Callable[[], bool] | None, stats: RunStats) -> bool:
+    """True when a shutdown was requested; marks the stats so callers can tell."""
+    if should_stop is None or not should_stop():
+        return False
+    if not stats.stopped:
+        log.info("stop requested: ending normalize after %d file(s)", stats.files)
+        stats.stopped = True
+    return True
+
+
 def _fail(stats: RunStats, what: str, exc: BaseException) -> None:
     stats.failed += 1
     log.error("%s: %s: %s", what, type(exc).__name__, _one_line(exc))
@@ -361,6 +373,7 @@ def run(
     since: date | None = None,
     all_: bool = False,
     watermark: datetime | None = None,
+    should_stop: Callable[[], bool] | None = None,
 ) -> RunStats:
     """Load ``raw_dir`` into the database through ``sink``. Re-running is safe."""
     raw_dir = Path(raw_dir)
@@ -398,6 +411,8 @@ def run(
 
     # 2. Run details.
     for path in _files(raw_dir / "activity", ".json"):
+        if _stop_requested(should_stop, stats):
+            return stats
         if not _selected(path, **selection):
             continue
         relative = _relative(path, raw_dir)
@@ -439,6 +454,8 @@ def run(
 
     # 3. FIT files: laps and 5 s samples in one transaction.
     for path in _files(raw_dir / "fit", ".fit"):
+        if _stop_requested(should_stop, stats):
+            return stats
         if not _selected(path, **selection):
             continue
         relative = _relative(path, raw_dir)
@@ -479,6 +496,8 @@ def run(
         day for day in (_date_from_name(path.stem) for path in sleep_paths) if day
     }
     for path in sleep_paths:
+        if _stop_requested(should_stop, stats):
+            return stats
         if not _selected(path, **selection):
             continue
         relative = _relative(path, raw_dir)
@@ -511,6 +530,8 @@ def run(
 
     # 6. HRV.
     for path in _files(raw_dir / "hrv_summaries", ".json"):
+        if _stop_requested(should_stop, stats):
+            return stats
         if not _selected(path, **selection):
             continue
         relative = _relative(path, raw_dir)
@@ -532,6 +553,8 @@ def run(
         for path in _files(raw_dir / kind, ".json"):
             months.setdefault(path.stem, {})[kind] = path
     for month in sorted(months):
+        if _stop_requested(should_stop, stats):
+            return stats
         paths = months[month]
         if not any(_selected(path, **selection) for path in paths.values()):
             continue

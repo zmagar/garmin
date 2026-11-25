@@ -15,7 +15,8 @@ import contextlib
 import logging
 import re
 from collections.abc import Mapping, Sequence
-from datetime import datetime
+from dataclasses import dataclass, field
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -23,16 +24,25 @@ from .config import DbSettings
 
 __all__ = [
     "ADVISORY_LOCK_KEY",
+    "COLLECTOR_LOCK_KEY",
+    "CollectorState",
     "DbError",
     "DbSink",
+    "DbStateStore",
     "MIGRATIONS_DIR",
+    "STATE_COUNTERS",
     "UPSERT_CHUNK_ROWS",
     "connect",
     "database_errors",
     "last_success_at",
+    "latest_data_epochs",
     "migrate",
     "now",
+    "read_state",
     "set_last_success_at",
+    "try_lock",
+    "unlock",
+    "write_state",
 ]
 log = logging.getLogger("collector.db")
 
@@ -43,13 +53,30 @@ MIGRATIONS_DIR = Path(__file__).resolve().parent.parent / "migrations"
 UPSERT_CHUNK_ROWS = 500
 
 #: Fixed key for ``pg_advisory_lock``; serialises concurrent ``migrate`` runs.
-ADVISORY_LOCK_KEY = 0x6761726D696E  # "garmin"
+ADVISORY_LOCK_KEY = 0x6761726D696E  # "garmin" -- held by `migrate` only
+
+#: "One collector job at a time" (0x6761726D72 = "garmr"). Session-level, taken by
+#: `run`, `backfill` and `normalize` -- never by `migrate`, which has its own key
+#: because a migration must be able to run while a cycle is fetching.
+COLLECTOR_LOCK_KEY = 0x6761726D72
 
 #: Table and column names are interpolated into SQL, so they must be plain.
 _IDENTIFIER = re.compile(r"^[a-z_][a-z0-9_]*$")
 
 #: Longest error text echoed into a log line.
 _ERROR_LIMIT = 300
+
+#: Counter columns of ``collector_state``. They mirror the Prometheus counters
+#: one-for-one (``collector_state.sync_failures`` <-> ``garmin_run_failures_total
+#: {stage="sync"}``), so a restart can re-apply them.
+STATE_COUNTERS: tuple[str, ...] = (
+    "sync_failures",
+    "normalize_failures",
+    "state_failures",
+    "files_failed",
+    "api_requests",
+    "slots_skipped",
+)
 
 
 class DbError(RuntimeError):
@@ -359,3 +386,167 @@ def set_last_success_at(conn: Any, when: datetime) -> None:
             "set last_success_at = excluded.last_success_at",
             (when,),
         )
+
+
+# --------------------------------------------------------------------------
+# collector state (scheduler window + counter mirrors)
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CollectorState:
+    """The one ``collector_state`` row.
+
+    ``last_successful_sync_date`` is ``None`` on a fresh database, which makes
+    ``collector run`` fall back to its default window. ``counters`` always carries
+    every :data:`STATE_COUNTERS` key, so callers never special-case a missing one.
+    """
+
+    last_successful_sync_date: date | None = None
+    counters: Mapping[str, int] = field(
+        default_factory=lambda: {name: 0 for name in STATE_COUNTERS}
+    )
+
+
+def read_state(conn: Any) -> CollectorState:
+    """Read the state row; an empty database reads as "nothing known yet"."""
+    columns = ", ".join(STATE_COUNTERS)
+    with conn.cursor() as cur:
+        cur.execute(
+            f"select last_successful_sync_date, {columns} "
+            f"from collector_state where singleton"
+        )
+        row = cur.fetchone()
+    conn.commit()
+    if row is None:
+        return CollectorState()
+    return CollectorState(
+        last_successful_sync_date=row[0],
+        counters={name: int(value or 0) for name, value in zip(STATE_COUNTERS, row[1:])},
+    )
+
+
+def write_state(
+    conn: Any,
+    *,
+    last_successful_sync_date: date | None = None,
+    counters: Mapping[str, int] | None = None,
+) -> None:
+    """Upsert the state row.
+
+    ``last_successful_sync_date=None`` leaves the stored date alone (it only ever
+    moves forward), and the counters move with ``GREATEST()`` so a concurrent
+    manual ``run`` cannot lower them.
+    """
+    _guard(STATE_COUNTERS, "counter column")
+    values = {name: int((counters or {}).get(name, 0)) for name in STATE_COUNTERS}
+    columns = ", ".join(STATE_COUNTERS)
+    placeholders = ", ".join(["%s"] * len(STATE_COUNTERS))
+    assignments = ", ".join(
+        f"{name} = greatest(collector_state.{name}, excluded.{name})"
+        for name in STATE_COUNTERS
+    )
+    parameters = [last_successful_sync_date, *(values[name] for name in STATE_COUNTERS)]
+    with conn.transaction():
+        conn.execute(
+            "insert into collector_state "
+            f"(singleton, last_successful_sync_date, {columns}) "
+            f"values (true, %s, {placeholders}) "
+            "on conflict (singleton) do update set "
+            # GREATEST() ignores NULLs, so this is "the later of the two dates":
+            # a stale writer (a manual `run` that read the row earlier, or a
+            # clock that moved back) can never widen tomorrow's window by
+            # dragging the date backwards.
+            "last_successful_sync_date = greatest("
+            "coalesce(excluded.last_successful_sync_date, "
+            "collector_state.last_successful_sync_date), "
+            "collector_state.last_successful_sync_date), "
+            f"{assignments}, updated_at = now()",
+            parameters,
+        )
+
+
+def latest_data_epochs(conn: Any) -> dict[str, float | None]:
+    """Epoch seconds of the newest sleep night and the newest activity.
+
+    ``sleep_daily.date`` is a *date*, so it is pinned to UTC midnight
+    (``::timestamp at time zone 'UTC'``) — otherwise the result would depend on
+    the session ``TimeZone``, which is how timezone bugs get in.
+    """
+    with conn.cursor() as cur:
+        cur.execute(
+            "select extract(epoch from (max(date)::timestamp at time zone 'UTC')), "
+            "(select extract(epoch from max(start_time)) from activities) "
+            "from sleep_daily"
+        )
+        row = cur.fetchone()
+    conn.commit()
+    if row is None:
+        return {"sleep": None, "activity": None}
+    sleep_epoch, activity_epoch = row
+    return {
+        "sleep": None if sleep_epoch is None else float(sleep_epoch),
+        "activity": None if activity_epoch is None else float(activity_epoch),
+    }
+
+
+def try_lock(conn: Any, key: int = COLLECTOR_LOCK_KEY) -> bool:
+    """Try to take the collector lock; ``False`` means another job holds it.
+
+    Session-level (``pg_try_advisory_lock``): it is released by :func:`unlock` or,
+    fail-safe, when the connection closes. Never waits -- both callers want an
+    immediate answer, either to skip the slot or to tell the user to come back.
+    """
+    with conn.cursor() as cur:
+        cur.execute("select pg_try_advisory_lock(%s)", (key,))
+        row = cur.fetchone()
+    conn.commit()
+    return bool(row and row[0])
+
+
+def unlock(conn: Any, key: int = COLLECTOR_LOCK_KEY) -> None:
+    """Release the collector lock (a no-op if this session does not hold it)."""
+    with conn.cursor() as cur:
+        cur.execute("select pg_advisory_unlock(%s)", (key,))
+    conn.commit()
+
+
+class DbStateStore:
+    """What one cycle needs from the database, behind one object.
+
+    ``collector.runcycle`` talks to this instead of to psycopg, so the cycle can
+    be unit-tested with an in-memory double while production uses the real row.
+    """
+
+    def __init__(self, conn: Any) -> None:
+        self._conn = conn
+
+    def read(self) -> CollectorState:
+        return read_state(self._conn)
+
+    def write(
+        self,
+        *,
+        last_successful_sync_date: date | None = None,
+        counters: Mapping[str, int] | None = None,
+    ) -> None:
+        write_state(
+            self._conn,
+            last_successful_sync_date=last_successful_sync_date,
+            counters=counters,
+        )
+
+    def latest_data(self) -> dict[str, float | None]:
+        return latest_data_epochs(self._conn)
+
+    def normalize_watermark(self) -> datetime | None:
+        return last_success_at(self._conn)
+
+    def sink(self) -> DbSink:
+        return DbSink(self._conn)
+
+    def try_lock(self) -> bool:
+        return try_lock(self._conn)
+
+    def unlock(self) -> None:
+        unlock(self._conn)

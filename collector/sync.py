@@ -10,7 +10,7 @@ given date always lands in the same file whichever ``--since`` asked for it::
     daily_summaries/<YYYY-MM>.json   range endpoint, whole calendar month
     stress/<YYYY-MM>.json            range endpoint, whole calendar month
     activities/<YYYY-MM>.json        whole activity list for the month
-    sleep/<date>.json                single night, one file per date
+    sleep/<date>.json                legacy, no longer fetched
     activity/<activity_id>.json      per-run detail
     fit/<activity_id>.fit            per-run FIT, unzipped from the ZIP
 
@@ -31,8 +31,10 @@ Month files (the five range endpoints and ``activities``):
   refetch moves it past the month end, so this can only ever happen once;
 * otherwise skipped without any HTTP request.
 
-Per-day ``sleep/<date>.json`` keeps the simpler rule for the one date it covers:
-missing, ``--force``, or inside the recent window. Per-run files
+Per-day ``sleep/<date>.json`` is **legacy**: since Phase 3 the single-day sleep
+endpoint is no longer fetched, because 54 nights on `.227` showed it is identical
+to the ``sleep_summaries`` entry for the same date. ``normalize`` still reads any
+files already on disk, and they still win over the summaries. Per-run files
 (``activity/<id>.json``, ``fit/<id>.fit``) are immutable -- a run's detail and
 FIT do not change once written, so only ``--force`` replaces them -- and a run is
 only fetched when its own date is inside ``[since, until]``, not merely when its
@@ -177,6 +179,8 @@ class SyncStats:
     skipped: int = 0
     runs: int = 0
     failed: int = 0
+    #: Set when ``should_stop`` asked the run to give up between files (SIGTERM).
+    stopped: bool = False
 
 
 @dataclass(frozen=True)
@@ -276,23 +280,14 @@ def _decide_month(
     return False, "exists"
 
 
-def _decide_day(
-    path: Path,
-    *,
-    day: date,
-    force: bool,
-    today: date,
-    refresh_days: int,
-) -> tuple[bool, str]:
-    """Return ``(should_fetch, reason)`` for one single-day raw file."""
-    if force:
-        return True, "forced"
-    if not path.exists():
-        return True, "missing"
-    recent_start = _recent_window_start(today, refresh_days)
-    if recent_start is not None and day >= recent_start:
-        return True, "recent"
-    return False, "exists"
+def _stop_requested(should_stop: Callable[[], bool] | None, stats: SyncStats) -> bool:
+    """True when a shutdown was requested; marks the stats so callers can tell."""
+    if should_stop is None or not should_stop():
+        return False
+    if not stats.stopped:
+        log.info("stop requested: ending sync after %d file(s)", stats.written)
+        stats.stopped = True
+    return True
 
 
 def _decide_immutable(path: Path, *, force: bool) -> tuple[bool, str]:
@@ -515,6 +510,7 @@ def sync(
     refresh_days: int = 2,
     page_limit: int = 20,
     today: date | None = None,
+    should_stop: Callable[[], bool] | None = None,
 ) -> SyncStats:
     """Fetch ``[since, until]`` from Garmin into ``raw_dir``. Re-running is safe."""
     if since > until:
@@ -544,6 +540,8 @@ def sync(
 
     # 1. Range endpoints, one file per month per endpoint.
     for span in plan:
+        if _stop_requested(should_stop, stats):
+            return stats
         for directory, fetch, label in RANGE_ENDPOINTS:
             path = raw_dir / directory / span.name
             should, reason = _decide_month(
@@ -564,29 +562,14 @@ def sync(
             if payload is not MISSING:
                 _write_json(path, payload, stats, raw_dir, reason)
 
-    # 2. Single-day sleep, one file per date (kept until the summaries prove complete).
-    cursor = since
-    while cursor <= last_day:
-        path = raw_dir / "sleep" / f"{cursor}.json"
-        should, reason = _decide_day(
-            path,
-            day=cursor,
-            force=force,
-            today=today,
-            refresh_days=refresh_days,
-        )
-        if should:
-            payload = _guarded(
-                stats, f"daily sleep {cursor}", lambda: client.sleep_day(cursor)
-            )
-            if payload is not MISSING:
-                _write_json(path, payload, stats, raw_dir, reason)
-        else:
-            _skip(path, stats, raw_dir, reason)
-        cursor += timedelta(days=1)
-
-    # 3. Activity lists per month, then detail + FIT for runs inside the window.
+    # 2. Activity lists per month, then detail + FIT for runs inside the window.
+    #    (Per-day sleep was dropped in Phase 3: over 54 nights on .227 the
+    #    per-day response and the summaries entry were identical field for
+    #    field, so `raw/sleep/` is now read-only legacy -- `normalize` still
+    #    prefers any file that is already there.)
     for span in plan:
+        if _stop_requested(should_stop, stats):
+            return stats
         path = raw_dir / "activities" / span.name
         should, reason = _decide_month(
             path,
@@ -618,6 +601,8 @@ def sync(
                 raise SyncError(f"{path} is not a JSON list; re-run with --force")
 
         for activity in activities:
+            if _stop_requested(should_stop, stats):
+                return stats
             if not isinstance(activity, dict):
                 log.warning("non-object row in %s; ignored", path.relative_to(raw_dir))
                 continue
