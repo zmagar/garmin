@@ -572,6 +572,31 @@ connections competing, plus "closing the first releases it"), by `test_runcycle`
 `test_backfill` for the skip-or-refuse split, and by `docs/PHASE3_VERIFY.md` §5b
 (two shells, one running backfill).
 
+### Found by running the real libraries (fixed 2026-11-24)
+
+Three defects that only appear with `prometheus-client 0.26.0`, `psycopg` and a
+real Postgres 16 — the exact class of bug the "test against the real library"
+rule exists for:
+
+1. **A label-less Gauge is exported as 0, not absent.** The plan's rule
+   `GarminCollectorStale` therefore fired after every scheduler restart (the gauge
+   read 1970 until the first cycle finished), and would fire falsely when the
+   startup cycle was skipped by the lock. Fixed by persisting the success time:
+   `collector_state.last_run_success_at` (migration 003, edited in place because it
+   was never deployed), written on every successful cycle and on a clean backfill,
+   restored into the gauge at startup with `Metrics.restore_success()`. The test
+   now asserts the real behaviour — 0 on a fresh install, the stored value after a
+   restart — instead of the absence the fake implied.
+2. **`tests/test_db_live.py` shared one scratch database without resetting it**, so
+   two tests passed alone and failed in the suite (a 2024-03-05 sleep row left
+   behind by another test; a `read_state()` that does not create the row). Fixed
+   by truncating every table in `setUp` and by writing the state row explicitly.
+3. **The rules were untested beyond text assertions.** Added
+   `monitoring/garmin-rules.test.yml` for `promtool test rules`: watch-not-syncing
+   quiet at 39 h and firing at 51 h, collector-stale firing 6 h after the last
+   success and quiet while successes continue, api-key firing at 13 days, quiet at
+   15, silent with no series.
+
 ### The `.244` facts (corrected 2026-11-24)
 
 The `./prometheus` directory is bind-mounted as a whole, so **no compose change**

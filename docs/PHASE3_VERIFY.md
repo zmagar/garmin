@@ -56,8 +56,13 @@ docker compose exec -T db psql -U garmin -c '\d collector_state'
 docker compose exec -T db psql -U garmin -c 'select * from collector_state;'
 ```
 
-Expected: one row (`singleton = t`, `last_successful_sync_date` NULL, every counter
-`0`) — or no row at all, which `read_state()` treats as "nothing known yet".
+Expected: one row (`singleton = t`, `last_successful_sync_date` NULL,
+`last_run_success_at` NULL, every counter `0`) — or no row at all, which
+`read_state()` treats as "nothing known yet".
+
+`last_run_success_at` exists because a label-less `prometheus_client` Gauge is
+exported as **0**, not as "absent": without it, every restart would look like a
+6-hour outage to `GarminCollectorStale` until the first cycle finished.
 
 ## 3. One cycle by hand
 
@@ -82,6 +87,12 @@ docker compose exec -T db psql -U garmin -c 'select last_successful_sync_date, a
 
 `last_successful_sync_date` is today and `api_requests` equals
 `api_requests=` at the end of `sync` — the counter mirror starts working here.
+`last_run_success_at` is now set too (this is what restores the success gauge
+after a restart):
+
+```bash
+docker compose exec -T db psql -U garmin -c 'select last_run_success_at from collector_state;'
+```
 
 Run it again straight away:
 
@@ -349,14 +360,28 @@ file descriptors, start time) are not published on a LAN endpoint.
 "early" compared to the local date. That is intended (`docs/PHASE3_VERIFY.md` §9
 and `tests/test_alerts.py` explain the arithmetic).
 
-**Counters survive a restart** — the whole point of `collector_state`:
+**Counters and the success time survive a restart** — the whole point of
+`collector_state`:
 
 ```bash
 before=$(curl -s 192.168.0.227:9466/metrics | awk '/^garmin_api_requests_total/{print $2}')
+before_success=$(curl -s 192.168.0.227:9466/metrics | awk '/^garmin_last_run_success_timestamp_seconds/{print $2}')
 docker compose restart scheduler && sleep 45
 after=$(curl -s 192.168.0.227:9466/metrics | awk '/^garmin_api_requests_total/{print $2}')
-echo "$before -> $after"      # after >= before; never back to 0
+after_success=$(curl -s 192.168.0.227:9466/metrics | awk '/^garmin_last_run_success_timestamp_seconds/{print $2}')
+echo "$before -> $after"                              # after >= before; never back to 0
+echo "$before_success -> $after_success"              # identical, never 0
 ```
+
+`after_success` must equal `before_success`: the gauge is restored from
+`collector_state.last_run_success_at` before the first cycle. A **0** here means the
+restore did not happen and `GarminCollectorStale` would fire ~10 minutes after every
+restart. It reads 0 only on a fresh install, or when the state row could not be read
+at startup (`serve` logs a warning and carries on) — in both cases the rule firing
+is the honest signal, and the startup cycle sets it within a minute.
+
+The gauge is only advanced when the state write succeeded, so the number a scrape
+shows is always the number the database holds.
 
 **Overlap is impossible, skips are logged.** Reproduce a cycle that outlives its
 slot by pinning the process for a while (either command works):
@@ -435,6 +460,24 @@ SUCCESS: /etc/prometheus/prometheus.yml is valid prometheus config file syntax
 curl -X POST http://localhost:9091/-/reload
 ```
 
+The rules are also unit-tested, which is cheaper than waiting for a real outage.
+Run this from the repo (or copy `monitoring/` over first):
+
+```bash
+docker run --rm -v "$PWD/monitoring:/m:ro" --entrypoint promtool \
+  prom/prometheus:v3.5.0 test rules /m/garmin-rules.test.yml
+```
+
+```
+SUCCESS
+```
+
+That file pins, with an exact synthetic clock: `GarminWatchNotSyncing` quiet at
+39 h in flight and firing at 51 h stale (and quiet when the collector itself is
+down), `GarminCollectorStale` firing 6 h after the last success and quiet while
+successes keep arriving, and `GarminApiKeyExpiring` firing at 13 days, quiet at
+15, silent when the series is absent. It runs offline — no `.227`, no `.244`.
+
 Then confirm, through the host port:
 
 ```bash
@@ -503,14 +546,14 @@ python3 -m unittest
 ```
 
 ```
-Ran 285 tests in 0.05s
+Ran 298 tests in 0.05s
 
-OK (skipped=37)
+OK (skipped=40)
 ```
 
-37 skips there, and all of them are the three modules that need a library the dev
-machine does not have: `test_metrics` (16, needs `prometheus_client`),
-`test_db_live` (14, needs `psycopg` **and** the opt-in below) and `test_fit` (7,
+40 skips there, and all of them are the three modules that need a library the dev
+machine does not have: `test_metrics` (18, needs `prometheus_client`),
+`test_db_live` (15, needs `psycopg` **and** the opt-in below) and `test_fit` (7,
 needs `fitdecode`).
 
 **Inside the container they must run.** `docker compose run` brings `db` up first
@@ -525,7 +568,7 @@ docker compose run --rm -e GARMIN_TEST_PG=1 -v "$PWD/tests:/app/tests:ro" \
 Expect:
 
 ```
-Ran 285 tests in 3.1s
+Ran 298 tests in 3.1s
 
 OK (skipped=1)
 ```
@@ -567,16 +610,21 @@ What the Phase 3 suite covers (and what each protects against):
 | the failure matrix: fatal vs contained vs stopped, exit codes, which counter moves, counters persisted on every path; the lock conflict in both policies | `tests/test_runcycle.py` | a normalize bug causing re-downloads; a lost `stage="state"`; a counter that resets after a restart |
 | slot maths, skip-when-late, no overlap, prompt `SIGTERM` | `tests/test_serve.py` | double-running cycles; a scheduler that ignores SIGTERM |
 | backfill order, 3-empty stop, `--to`, resume, one normalize at the end, a bad key aborting instead of walking months | `tests/test_backfill.py` | walking into 2015 forever; re-fetching past months |
-| **real `prometheus_client`**: exposition names/types/labels, `_total`, restore-by-`inc`, absent expiry gauge, duplicate registration, no `python_info`/`process_*` | `tests/test_metrics.py` | the Phase 2 class of bug (a fake hiding an API difference) |
-| **real `psycopg`**: migrations, upsert/prune round-trips, `date`/`timestamptz`, `GREATEST()` counters and date, timezone-independent epochs, **two connections fighting for the advisory lock** | `tests/test_db_live.py` | a psycopg2-style call; a timezone-dependent metric |
+| **real `prometheus_client`**: exposition names/types/labels, `_total`, restore-by-`inc`, the success gauge reading **0** before the first success and the restored value after a restart, absent expiry gauge, duplicate registration, no `python_info`/`process_*` | `tests/test_metrics.py` | the Phase 2 class of bug (a fake hiding an API difference); a restart that looks like a 6-hour outage |
+| **real `psycopg`**: migrations, upsert/prune round-trips, `date`/`timestamptz`, `GREATEST()` counters/date/success time (each test truncates first, so order does not matter), timezone-independent epochs, **two connections fighting for the advisory lock** | `tests/test_db_live.py` | a psycopg2-style call; a timezone-dependent metric; an order-dependent test that passes alone and fails in the suite |
 | **real `fitdecode`**: laps, samples, scales | `tests/test_fit.py` | double-scaled FIT values |
-| rule thresholds and the 48 h arithmetic (morning, summer time, late evening, a whole missing day) | `tests/test_alerts.py` | a rule that fires every morning |
+| rule thresholds, the 48 h arithmetic (morning, summer time, late evening, a whole missing day), and that `garmin-rules.test.yml` expects exactly the annotations the rules emit | `tests/test_alerts.py` | a rule that fires every morning; a promtool suite that fails on .227 over a reworded description |
+| the rules themselves under `promtool test rules` (§7) | `monitoring/garmin-rules.test.yml` | a threshold silently changing behaviour |
 
 ## 12. What is still unproven after this
 
 - Every step above was **not executed by the agent** (no network, no SSH).
-- The `.244` side is a template: the exact volume line depends on
-  `/opt/docker/monitoring/docker-compose.yml`, which the agent has not seen.
+- The `.244` steps were written from the facts you supplied (whole `./prometheus`
+  directory bind-mounted, host port 9091, `--web.enable-lifecycle`), not from a
+  session on that host.
+- On a **fresh install** `garmin_last_run_success_timestamp_seconds` reads 0 until
+  the first cycle finishes, which is why `GarminCollectorStale` fires about 10
+  minutes after a first-ever start that cannot complete a cycle. That is intended.
 - Alert *delivery* is Phase 5; these rules only appear under
   `http://192.168.0.244:9091/alerts`.
 - `GARMIN_API_KEY_EXPIRES` is a human-maintained value: nothing verifies that the

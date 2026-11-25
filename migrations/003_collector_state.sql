@@ -9,9 +9,15 @@
 -- startup and writes the absolute value back after every cycle. Writes use
 -- GREATEST(), so two processes (the scheduler plus a manual `run`) can never
 -- move a counter backwards.
+--
+-- `last_run_success_at` is the same story for a *gauge*: a label-less Gauge is
+-- exported as 0 the moment it is created, so `garmin_last_run_success_timestamp_
+-- seconds` would read 1970 after a restart until the first cycle finished. It is
+-- restored from here at startup instead. Only a truly fresh install reads 0.
 create table collector_state (
     singleton                boolean     primary key default true,
     last_successful_sync_date date,
+    last_run_success_at      timestamptz,
     sync_failures            bigint      not null default 0,
     normalize_failures       bigint      not null default 0,
     state_failures           bigint      not null default 0,
@@ -28,6 +34,10 @@ comment on table collector_state is
 comment on column collector_state.last_successful_sync_date is
     'Newest date whose sync range was requested without a single failed file; '
     'collector run re-reads from one day before it after an outage';
+comment on column collector_state.last_run_success_at is
+    'End of the last cycle with no fatal error in any stage. Persisted because a '
+    'prometheus_client Gauge starts at 0, not at "absent": without this, every '
+    'scheduler restart would look like a 6-hour outage to GarminCollectorStale';
 comment on column collector_state.sync_failures is
     'Mirror of garmin_run_failures_total{stage="sync"}';
 comment on column collector_state.normalize_failures is

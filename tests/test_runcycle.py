@@ -97,11 +97,16 @@ class FakeStore:
             last_successful_sync_date=self.state.last_successful_sync_date
         )
 
-    def write(self, *, last_successful_sync_date=None, counters=None) -> None:
+    def write(self, *, last_successful_sync_date=None, counters=None,
+              last_run_success_at=None) -> None:
         if self.write_error is not None:
             raise self.write_error
         self.writes.append(
-            {"last_successful_sync_date": last_successful_sync_date, "counters": dict(counters or {})}
+            {
+                "last_successful_sync_date": last_successful_sync_date,
+                "counters": dict(counters or {}),
+                "last_run_success_at": last_run_success_at,
+            }
         )
 
     def latest_data(self):
@@ -235,6 +240,33 @@ class CleanCycleTests(CycleTestCase):
         self.assertEqual(self.metrics.named("attempt"), [(self.clock_values[0].timestamp(),)])
         self.assertEqual(self.metrics.named("duration"), [(30.0,)])
 
+    def test_a_successful_cycle_persists_the_success_time(self):
+        # A label-less Gauge reads 0 after a restart, so the time has to live in
+        # the database; the gauge and the stored value must be the same instant.
+        result = self.run_cycle()
+
+        stored = self.store.writes[-1]["last_run_success_at"]
+        self.assertIsNotNone(stored)
+        self.assertEqual(result.success_at, stored)
+        self.assertEqual(
+            self.metrics.named("success"), [(stored.timestamp(),)]
+        )
+
+    def test_a_contained_failure_still_persists_the_success_time(self):
+        # D2: no fatal error means the gauge advances, so it is persisted too.
+        self.sync_stats = SyncStats(written=1, failed=1)
+        self.run_cycle()
+        self.assertIsNotNone(self.store.writes[-1]["last_run_success_at"])
+
+    def test_a_failed_cycle_does_not_move_the_success_time(self):
+        def broken(**kwargs):
+            raise runcycle.SyncError("401")
+
+        result = self.run_cycle(sync_fn=broken)
+
+        self.assertIsNone(result.success_at)
+        self.assertIsNone(self.store.writes[-1]["last_run_success_at"])
+
     def test_the_latest_data_gauges_are_published_after_normalize(self):
         self.run_cycle()
         self.assertEqual(
@@ -350,8 +382,14 @@ class FatalFailureTests(CycleTestCase):
     def test_a_failed_state_write_is_logged_but_not_fatal(self):
         self.store.write_error = OSError("disk gone")
         result = self.run_cycle()
+
         self.assertEqual(result.exit_code, 0)
         self.assertTrue(result.success)
+        # But it is *not* claimed as a success: the gauge must never hold an
+        # instant the database does not, or a restart would rewind it.
+        self.assertIsNone(result.success_at)
+        self.assertEqual(self.metrics.named("success"), [])
+        self.assertEqual(len(self.metrics.named("attempt")), 1)
 
 
 class LockConflictTests(CycleTestCase):

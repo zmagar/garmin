@@ -21,7 +21,7 @@ import importlib.util
 import os
 import unittest
 import uuid
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from collector import db
 from collector.config import DbSettings
@@ -114,8 +114,26 @@ class LiveDatabaseTests(unittest.TestCase):
         # real database, so a test must not touch it.
         cls.applied, cls.skipped = db.migrate(cls.conn)
 
+    #: Every table a test writes to, emptied before each test: the class shares
+    #: one scratch database, so a test must not depend on which ran before it.
+    TABLES_TO_CLEAR = (
+        "sleep_daily",
+        "hrv_daily",
+        "wellness_daily",
+        "activities",
+        "runs",
+        "run_laps",
+        "run_samples",
+        "collector_state",
+        "normalize_state",
+    )
+
     def setUp(self) -> None:
         self.sink = db.DbSink(self.conn)
+        self.conn.execute(
+            "truncate " + ", ".join(self.TABLES_TO_CLEAR) + " restart identity"
+        )
+        self.conn.commit()
 
     # -- migrations --------------------------------------------------------
 
@@ -258,10 +276,34 @@ class LiveDatabaseTests(unittest.TestCase):
             db.read_state(self.conn).last_successful_sync_date, date(2026, 11, 25)
         )
 
+    def test_the_success_time_round_trips_and_only_moves_forward(self):
+        # A Gauge reads 0 after a restart, so this value is what keeps
+        # GarminCollectorStale quiet; it must survive a restart and never regress.
+        when = datetime(2026, 11, 24, 17, 17, 30, tzinfo=timezone.utc)
+        db.write_state(self.conn, last_run_success_at=when)
+
+        state = db.read_state(self.conn)
+        self.assertIsNotNone(state.last_run_success_at)
+        self.assertEqual(state.last_run_success_at, when)
+        self.assertEqual(state.last_run_success_at.tzinfo, timezone.utc)
+
+        # A None leaves it alone, an older value cannot drag it back, a newer one
+        # does move it.
+        db.write_state(self.conn, last_run_success_at=None)
+        self.assertEqual(db.read_state(self.conn).last_run_success_at, when)
+
+        db.write_state(self.conn, last_run_success_at=when - timedelta(days=2))
+        self.assertEqual(db.read_state(self.conn).last_run_success_at, when)
+
+        later = when + timedelta(minutes=1)
+        db.write_state(self.conn, last_run_success_at=later)
+        self.assertEqual(db.read_state(self.conn).last_run_success_at, later)
+
     def test_a_second_state_row_is_refused(self):
         import psycopg
 
-        db.read_state(self.conn)  # make sure the row exists
+        # read_state() does not create the row -- the upsert in write_state does.
+        db.write_state(self.conn)
         with self.assertRaises(psycopg.errors.Error):
             self.conn.execute("insert into collector_state (singleton) values (true)")
         self.conn.rollback()

@@ -156,6 +156,9 @@ class CycleResult:
     error: str | None = None
     #: Another collector job held the lock, so this cycle did nothing at all.
     busy: bool = False
+    #: When this cycle counted as successful (persisted, so a restart can restore
+    #: the gauge instead of leaving it at 0).
+    success_at: datetime | None = None
 
     @property
     def success(self) -> bool:
@@ -265,8 +268,10 @@ def run_cycle(
             # quiet because success does not advance either way.
             metrics.record_duration(result.duration_s)
             metrics.record_attempt(finished.timestamp())
-            if result.success:
-                metrics.record_success(finished.timestamp())
+            if result.success and result.success_at is not None:
+                # Exactly the instant that was persisted, so the gauge and the
+                # database cannot disagree after a restart.
+                metrics.record_success(result.success_at.timestamp())
 
 
 def _cycle(
@@ -334,7 +339,7 @@ def _cycle_locked(
     """The cycle proper, with the collector lock already held."""
     if should_stop is not None and should_stop():
         result.stopped = True
-        _persist_state(store=store, metrics=metrics, result=result)
+        _persist_state(store=store, metrics=metrics, result=result, clock=clock)
         return
 
     try:
@@ -382,7 +387,7 @@ def _cycle_locked(
         # The counters still have to survive a restart: a fatal sync increments
         # garmin_run_failures_total{stage="sync"}, and that increment is persisted
         # here rather than only living in the process.
-        _persist_state(store=store, metrics=metrics, result=result)
+        _persist_state(store=store, metrics=metrics, result=result, clock=clock)
         return
 
     try:
@@ -413,7 +418,7 @@ def _cycle_locked(
     if result.sync.ran and not result.sync.fatal and not result.sync.failed_files:
         result.advance_to = today
 
-    _persist_state(store=store, metrics=metrics, result=result)
+    _persist_state(store=store, metrics=metrics, result=result, clock=clock)
 
 
 def _sync_stage(
@@ -498,15 +503,29 @@ def _publish_latest_data(*, store: Any, metrics: Any) -> None:
         metrics.set_latest_data(kind, epoch)
 
 
-def _persist_state(*, store: Any, metrics: Any, result: CycleResult) -> None:
-    """Write the counter mirrors (and the new window) back to the database."""
+def _persist_state(
+    *, store: Any, metrics: Any, result: CycleResult, clock: Callable[[], datetime]
+) -> None:
+    """Write the counter mirrors, the new window and the success time back.
+
+    ``result.success_at`` is only set once the row is actually written, so the
+    gauge in the ``finally`` cannot claim an instant the database does not know:
+    after a restart the restored value must be the same number a scrape would have
+    seen. A failed write therefore means no success stamp at all (and
+    ``GarminCollectorStale`` firing is then the honest signal that the state row
+    is unreachable).
+    """
+    success_at = clock() if result.success else None
     try:
         store.write(
             last_successful_sync_date=result.advance_to,
             counters=metrics.snapshot(),
+            last_run_success_at=success_at,
         )
     except _FATAL_ERRORS as exc:
         log.error("run: cannot write collector_state: %s", _one_line(exc))
+        return
+    result.success_at = success_at
 
 
 def describe_failures(result: CycleResult) -> Mapping[str, int]:

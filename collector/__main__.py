@@ -374,7 +374,9 @@ def _run_once(args: argparse.Namespace) -> int:
     try:
         with db.connect(db_settings) as conn:
             store = db.DbStateStore(conn)
-            metrics.restore(store.read().counters)
+            state = store.read()
+            metrics.restore(state.counters)
+            metrics.restore_success(state.last_run_success_at)
             result = run_cycle(settings=settings, metrics=metrics, store_factory=_fixed_store(store))
     except _database_failures() as exc:
         metrics.count_failure("state")
@@ -413,7 +415,9 @@ def _run_backfill(args: argparse.Namespace) -> int:
     try:
         with db.connect(db_settings) as conn:
             store = db.DbStateStore(conn)
-            metrics.restore(store.read().counters)
+            state = store.read()
+            metrics.restore(state.counters)
+            metrics.restore_success(state.last_run_success_at)
             result = backfill(
                 settings=settings,
                 store=store,
@@ -449,7 +453,11 @@ def _run_serve(args: argparse.Namespace) -> int:
 
     try:
         with db.connect(db_settings) as conn:
-            metrics.restore(db.read_state(conn).counters)
+            state = db.read_state(conn)
+            metrics.restore(state.counters)
+            # A Gauge reads 0 from creation, so without this a restart looks like
+            # a 6-hour outage until the first cycle finishes.
+            metrics.restore_success(state.last_run_success_at)
     except _database_failures() as exc:
         log.warning(
             "serve: cannot read collector_state yet (%s); counters start at 0",

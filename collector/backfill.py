@@ -22,7 +22,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -298,6 +298,15 @@ def _walk(
         result=result,
         should_stop=should_stop,
     )
+    # A *completed* clean walk is a successful cycle too, so the success gauge
+    # survives a restart that happens before the scheduler's first cycle. An
+    # interrupted walk (`stopped_at`) is not: claiming it would hide a real outage
+    # from GarminCollectorStale for up to 6 h.
+    if result.failed == 0 and result.stopped_at is None:
+        try:
+            store.write(last_run_success_at=datetime.now(timezone.utc))
+        except Exception as exc:  # pragma: no cover - the walk already succeeded
+            log.warning("backfill: cannot record the success time: %s", _one_line(exc))
     log.info("backfill: %s", result.line())
     return result
 

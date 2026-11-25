@@ -283,6 +283,16 @@ garmin/                  # repo root → deployed to /opt/docker/garmin
   `scp`-ed in place, validated with `docker exec prometheus promtool check config`
   and reloaded with `curl -X POST http://localhost:9091/-/reload` (host 9091 →
   container 9090). Never `docker cp`.
+- 2026-11-24 — **The success time is persisted too**
+  (`collector_state.last_run_success_at`). A label-less `prometheus_client` Gauge is
+  exported as **0**, not as "absent", so without it every scheduler restart would
+  look like a 6-hour outage to `GarminCollectorStale`. Written on every successful
+  cycle and on a clean backfill, restored into the gauge at startup with
+  `GREATEST()` on update. Only a fresh install reads 0.
+- 2026-11-24 — **The alert rules have their own unit tests**
+  (`monitoring/garmin-rules.test.yml`, `promtool test rules`): a synthetic clock
+  pins the 48 h/6 h/14 day boundaries and both quiet and firing cases, so a
+  threshold change cannot be a silent behaviour change.
 - 2026-11-24 — **`last_successful_sync_date` lives in the database**, in
   `collector_state`, together with the counter mirrors: one state row, no file to
   lose, no second source of truth.

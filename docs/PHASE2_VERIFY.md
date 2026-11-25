@@ -388,9 +388,9 @@ python3 -m unittest
 ```
 
 ```
-Ran 285 tests in 0.05s
+Ran 298 tests in 0.05s
 
-OK (skipped=37)
+OK (skipped=40)
 ```
 
 (Phase 2's own numbers were 160 tests / 7 skips; Phase 3 added the scheduler,
@@ -407,7 +407,7 @@ docker compose run --rm -v "$PWD/tests:/app/tests:ro" --entrypoint python collec
 ```
 
 ```
-Ran 285 tests in 0.21s
+Ran 298 tests in 0.21s
 
 OK
 ```

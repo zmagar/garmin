@@ -21,6 +21,10 @@
 #   docker exec prometheus promtool check config /etc/prometheus/prometheus.yml
 #   curl -X POST http://localhost:9091/-/reload      # --web.enable-lifecycle is on
 #
+# The rules themselves are tested by garmin-rules.test.yml (promtool):
+#   docker run --rm -v "$PWD/monitoring:/m:ro" --entrypoint promtool \
+#     prom/prometheus:v3.5.0 test rules /m/garmin-rules.test.yml
+#
 # Never `docker cp`: a copied file is lost when the container is recreated.
 # Prometheus is published on host port 9091 (9090 belongs to Cockpit); inside the
 # container it is still 9090, which is why the reload URL uses 9091.
@@ -29,8 +33,12 @@ groups:
   - name: garmin
     rules:
       # The collector itself: a cycle with no fatal error in any stage.
-      # Cannot fire on a fresh install (no series yet) -- GarminScrapeDown covers
-      # "never came up".
+      #
+      # The gauge is restored from collector_state at startup (a label-less Gauge
+      # reads 0, not "absent"), so a restart does not look like an outage. It
+      # still reads 0 on a truly fresh install, and if the state row cannot be read
+      # at startup (`serve` logs a warning and carries on) -- in both cases this
+      # rule firing is right: the startup cycle should set it within a minute.
       - alert: GarminCollectorStale
         expr: time() - garmin_last_run_success_timestamp_seconds > 6 * 3600
         for: 10m
@@ -38,9 +46,7 @@ groups:
           severity: critical
         annotations:
           summary: "No successful Garmin cycle for 6 h"
-          description: >-
-            Check `docker compose logs scheduler` on .227, then
-            `curl -s 192.168.0.227:9466/metrics | grep ^garmin_`.
+          description: "Check 'docker compose logs scheduler' on .227, then 'curl -s 192.168.0.227:9466/metrics | grep ^garmin_'."
 
       # Per-file problems (a 4xx for one night, an unreadable FIT). A cycle with
       # contained failures still counts as successful, so this is the rule that
@@ -51,10 +57,8 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: "Garmin files failing ({{ $value | printf \"%.0f\" }} in 6 h)"
-          description: >-
-            Contained per-file failures: grep the scheduler log on .227 for
-            `failed`, then re-run `docker compose run --rm collector run`.
+          summary: "Garmin files failing in the last 6 h"
+          description: "Contained per-file failures: {{ $value | humanize }} file(s) in 6 h. Grep the scheduler log on .227 for 'failed', then re-run 'docker compose run --rm collector run'."
 
       # GARMIN_API_KEY_EXPIRES is set by hand (the API does not report it). When
       # it is unset the series does not exist at all, so this rule cannot fire.
@@ -65,9 +69,7 @@ groups:
           severity: warning
         annotations:
           summary: "Garmin Personal API key expires within 14 days"
-          description: >-
-            Rotate the key, then update GARMIN_API_KEY_EXPIRES in .env on .227 and
-            restart the scheduler.
+          description: "Rotate the key, then update GARMIN_API_KEY_EXPIRES in .env on .227 and restart the scheduler."
 
       # The collector works but the watch has not synced. 48 h, not 36 h:
       # garmin_latest_data_timestamp_seconds{kind="sleep"} is a calendarDate pinned
@@ -87,9 +89,7 @@ groups:
           severity: warning
         annotations:
           summary: "Collector healthy, but no new sleep data for 48 h"
-          description: >-
-            The watch has not synced to Garmin Connect. Open the Garmin Connect
-            app or sync the watch; the collector needs nothing.
+          description: "The watch has not synced to Garmin Connect. Open the Garmin Connect app or sync the watch; the collector needs nothing."
 
       - alert: GarminScrapeDown
         expr: up{job="garmin"} == 0
@@ -98,6 +98,4 @@ groups:
           severity: critical
         annotations:
           summary: "Garmin metrics endpoint unreachable for 15 min"
-          description: >-
-            `docker compose ps` on .227; the scheduler service should be running
-            and publishing 192.168.0.227:9466.
+          description: "Run 'docker compose ps' on .227; the scheduler service should be running and publishing 192.168.0.227:9466."

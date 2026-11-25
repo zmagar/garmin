@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import importlib.util
 import unittest
-from datetime import date
+from datetime import date, datetime, timezone
 
 from collector import metrics as metrics_module
 from collector.metrics import (
@@ -86,9 +86,13 @@ class MetricsExpositionTests(unittest.TestCase):
         self.assertEqual(sample_value(text, "garmin_last_run_success_timestamp_seconds"), 999.0)
         self.assertEqual(sample_value(text, "garmin_run_duration_seconds"), 42.5)
 
-    def test_the_success_gauge_is_absent_until_a_cycle_finishes(self):
+    def test_the_success_gauge_reads_zero_before_the_first_success(self):
+        # This is the real library's behaviour and it is why the success time is
+        # persisted: a label-less Gauge is exported as 0 from creation, not as an
+        # absent series. Without `restore_success()` at startup,
+        # GarminCollectorStale would fire after every restart.
         text = exposition(self.build())
-        self.assertIsNone(sample_value(text, "garmin_last_run_success_timestamp_seconds"))
+        self.assertEqual(sample_value(text, "garmin_last_run_success_timestamp_seconds"), 0.0)
 
     def test_failures_are_labelled_per_stage(self):
         metrics = self.build()
@@ -218,6 +222,26 @@ class CounterPersistenceTests(unittest.TestCase):
         metrics = self.build()
         metrics.restore({})
         self.assertEqual(metrics.snapshot()["api_requests"], 0)
+
+    def test_a_restart_restores_the_success_time(self):
+        before = datetime(2026, 11, 24, 17, 17, 30, tzinfo=timezone.utc)
+        after = self.build()
+        after.restore_success(before)
+        text = exposition(after)
+        self.assertEqual(
+            sample_value(text, "garmin_last_run_success_timestamp_seconds"),
+            before.timestamp(),
+        )
+
+    def test_a_fresh_install_has_nothing_to_restore(self):
+        metrics = self.build()
+        metrics.restore_success(None)
+        self.assertEqual(
+            sample_value(
+                exposition(metrics), "garmin_last_run_success_timestamp_seconds"
+            ),
+            0.0,
+        )
 
     def test_the_default_registry_is_private_not_the_global_one(self):
         # prometheus_client.REGISTRY also carries python_info/process_* (version,

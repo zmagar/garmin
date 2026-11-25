@@ -105,7 +105,8 @@ class Metrics:
         counter = prometheus.Counter
         self._last_success = gauge(
             "garmin_last_run_success_timestamp_seconds",
-            "End of the last cycle with no fatal error in any stage (epoch seconds).",
+            "End of the last cycle with no fatal error in any stage (epoch seconds). "
+            "0 until the first success after a fresh install.",
             registry=self._registry,
         )
         self._last_attempt = gauge(
@@ -211,6 +212,22 @@ class Metrics:
     def snapshot(self) -> dict[str, int]:
         """The counters as absolute values, ready for ``collector_state``."""
         return dict(self._mirrors)
+
+    def restore_success(self, when: datetime | None) -> None:
+        """Re-apply the persisted success time after a restart.
+
+        Needed because a label-less Gauge is exported as **0**, not as "absent",
+        from the moment it is created: without this, a restart would read as
+        1970 and ``GarminCollectorStale`` would fire before the first cycle.
+        Only a truly fresh install (no state row) reads 0.
+        """
+        if when is None:
+            return
+        if when.tzinfo is None:
+            # A timestamptz always comes back aware; a naive value would silently
+            # be read as local time and skew the alert by the UTC offset.
+            when = when.replace(tzinfo=timezone.utc)
+        self._last_success.set(when.timestamp())
 
     def restore(self, counters: Mapping[str, int]) -> None:
         """Re-apply persisted counter values after a restart."""

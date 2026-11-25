@@ -16,7 +16,7 @@ import logging
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -403,6 +403,8 @@ class CollectorState:
     """
 
     last_successful_sync_date: date | None = None
+    #: End of the last cycle with no fatal error (the success gauge's value).
+    last_run_success_at: datetime | None = None
     counters: Mapping[str, int] = field(
         default_factory=lambda: {name: 0 for name in STATE_COUNTERS}
     )
@@ -413,7 +415,7 @@ def read_state(conn: Any) -> CollectorState:
     columns = ", ".join(STATE_COUNTERS)
     with conn.cursor() as cur:
         cur.execute(
-            f"select last_successful_sync_date, {columns} "
+            f"select last_successful_sync_date, last_run_success_at, {columns} "
             f"from collector_state where singleton"
         )
         row = cur.fetchone()
@@ -422,7 +424,8 @@ def read_state(conn: Any) -> CollectorState:
         return CollectorState()
     return CollectorState(
         last_successful_sync_date=row[0],
-        counters={name: int(value or 0) for name, value in zip(STATE_COUNTERS, row[1:])},
+        last_run_success_at=row[1],
+        counters={name: int(value or 0) for name, value in zip(STATE_COUNTERS, row[2:])},
     )
 
 
@@ -431,14 +434,19 @@ def write_state(
     *,
     last_successful_sync_date: date | None = None,
     counters: Mapping[str, int] | None = None,
+    last_run_success_at: datetime | None = None,
 ) -> None:
     """Upsert the state row.
 
-    ``last_successful_sync_date=None`` leaves the stored date alone (it only ever
-    moves forward), and the counters move with ``GREATEST()`` so a concurrent
-    manual ``run`` cannot lower them.
+    ``last_successful_sync_date=None`` and ``last_run_success_at=None`` leave the
+    stored values alone (they only ever move forward), and the counters move with
+    ``GREATEST()`` so a concurrent manual ``run`` cannot lower them.
     """
     _guard(STATE_COUNTERS, "counter column")
+    if last_run_success_at is not None and last_run_success_at.tzinfo is None:
+        # A naive value would be cast with the session TimeZone, silently skewing
+        # the success gauge (and therefore GarminCollectorStale) by the UTC offset.
+        last_run_success_at = last_run_success_at.replace(tzinfo=timezone.utc)
     values = {name: int((counters or {}).get(name, 0)) for name in STATE_COUNTERS}
     columns = ", ".join(STATE_COUNTERS)
     placeholders = ", ".join(["%s"] * len(STATE_COUNTERS))
@@ -446,12 +454,16 @@ def write_state(
         f"{name} = greatest(collector_state.{name}, excluded.{name})"
         for name in STATE_COUNTERS
     )
-    parameters = [last_successful_sync_date, *(values[name] for name in STATE_COUNTERS)]
+    parameters = [
+        last_successful_sync_date,
+        last_run_success_at,
+        *(values[name] for name in STATE_COUNTERS),
+    ]
     with conn.transaction():
         conn.execute(
             "insert into collector_state "
-            f"(singleton, last_successful_sync_date, {columns}) "
-            f"values (true, %s, {placeholders}) "
+            f"(singleton, last_successful_sync_date, last_run_success_at, {columns}) "
+            f"values (true, %s, %s, {placeholders}) "
             "on conflict (singleton) do update set "
             # GREATEST() ignores NULLs, so this is "the later of the two dates":
             # a stale writer (a manual `run` that read the row earlier, or a
@@ -461,6 +473,10 @@ def write_state(
             "coalesce(excluded.last_successful_sync_date, "
             "collector_state.last_successful_sync_date), "
             "collector_state.last_successful_sync_date), "
+            "last_run_success_at = greatest("
+            "coalesce(excluded.last_run_success_at, "
+            "collector_state.last_run_success_at), "
+            "collector_state.last_run_success_at), "
             f"{assignments}, updated_at = now()",
             parameters,
         )
@@ -529,11 +545,13 @@ class DbStateStore:
         *,
         last_successful_sync_date: date | None = None,
         counters: Mapping[str, int] | None = None,
+        last_run_success_at: datetime | None = None,
     ) -> None:
         write_state(
             self._conn,
             last_successful_sync_date=last_successful_sync_date,
             counters=counters,
+            last_run_success_at=last_run_success_at,
         )
 
     def latest_data(self) -> dict[str, float | None]:

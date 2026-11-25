@@ -1,0 +1,126 @@
+# promtool unit tests for garmin-rules.yml.
+#
+#   docker run --rm -v "$PWD/monitoring:/m:ro" --entrypoint promtool \
+#     prom/prometheus:v3.5.0 test rules /m/garmin-rules.test.yml
+#
+# The synthetic clock starts at the Unix epoch (1970-01-01T00:00:00Z), so `time()`
+# is just the number of seconds since then: at `eval_time: 52h` the expression sees
+# time() = 187200. That is what makes the arithmetic below checkable instead of
+# hand-waved -- every value is a positive, exact number of seconds.
+#
+# What is pinned here (and cannot drift silently):
+#   * GarminWatchNotSyncing is QUIET at a normal morning (one night in flight =
+#     39 h < 48 h) and FIRES once the newest sleep is 49 h old, but only while the
+#     collector itself is healthy;
+#   * GarminCollectorStale fires after 6 h without a success and stays quiet while
+#     successes keep arriving;
+#   * GarminApiKeyExpiring fires with 13 days left, is quiet with 15, and is silent
+#     (no series at all) when GARMIN_API_KEY_EXPIRES is unset.
+rule_files:
+  - garmin-rules.yml
+
+evaluation_interval: 1m
+
+tests:
+  # ---------------------------------------------------------------- stale ---
+  # 1m resolution so `for: 10m` is exercised properly.
+  - interval: 1m
+    input_series:
+      # A success 7 hours ago and nothing since: the gauge is frozen at 0 while
+      # time() climbs past 6 h.
+      - series: 'garmin_last_run_success_timestamp_seconds'
+        values: '0x430'
+    alert_rule_test:
+      - eval_time: 7h
+        alertname: GarminCollectorStale
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: "No successful Garmin cycle for 6 h"
+              description: "Check 'docker compose logs scheduler' on .227, then 'curl -s 192.168.0.227:9466/metrics | grep ^garmin_'."
+
+  - interval: 1m
+    input_series:
+      # The gauge tracks the clock: a success every minute, so the age is 0.
+      - series: 'garmin_last_run_success_timestamp_seconds'
+        values: '0+60x430'
+    alert_rule_test:
+      - eval_time: 7h
+        alertname: GarminCollectorStale
+        exp_alerts: []
+
+  # ------------------------------------------------------------- watch ------
+  # 1h resolution: the rule's `for` is 1h, and every age below is a whole hour.
+  - interval: 1h
+    input_series:
+      # Newest sleep sample: 1 hour after the epoch, i.e. frozen. The age is
+      # whatever time() has grown to since.
+      - series: 'garmin_latest_data_timestamp_seconds{kind="sleep"}'
+        values: '3600x60'
+      # The collector is healthy: a success every hour.
+      - series: 'garmin_last_run_success_timestamp_seconds'
+        values: '0+3600x60'
+    alert_rule_test:
+      # A normal morning: 144000 - 3600 = 140400 s = 39 h in flight -> quiet.
+      # (39 h is exactly what a 07:00 Pacific check reads on a normal day; a 36 h
+      # threshold would have fired here, which is why the rule uses 48 h.)
+      - eval_time: 40h
+        alertname: GarminWatchNotSyncing
+        exp_alerts: []
+      # Two nights missing: 187200 - 3600 = 183600 s = 51 h -> firing (true
+      # since the age passed 48 h, i.e. from 50 h, so `for: 1h` is satisfied).
+      - eval_time: 52h
+        alertname: GarminWatchNotSyncing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "Collector healthy, but no new sleep data for 48 h"
+              description: "The watch has not synced to Garmin Connect. Open the Garmin Connect app or sync the watch; the collector needs nothing."
+
+  - interval: 1h
+    input_series:
+      # Sleep is 51 h stale, but so is the collector: GarminCollectorStale owns
+      # this situation. The `and on()` clause keeps the watch rule quiet so the
+      # page names the right cause.
+      - series: 'garmin_latest_data_timestamp_seconds{kind="sleep"}'
+        values: '3600x60'
+      - series: 'garmin_last_run_success_timestamp_seconds'
+        values: '0x60'
+    alert_rule_test:
+      - eval_time: 52h
+        alertname: GarminWatchNotSyncing
+        exp_alerts: []
+
+  # ------------------------------------------------------------ api key -----
+  # Expiry at 1440000 s (400 h after the epoch).
+  - interval: 1h
+    input_series:
+      - series: 'garmin_api_key_expiry_timestamp_seconds'
+        values: '1440000x120'
+    alert_rule_test:
+      # 316800 s = 88 h -> 1440000 - 316800 = 1123200 s = 13 days left < 14.
+      - eval_time: 88h
+        alertname: GarminApiKeyExpiring
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "Garmin Personal API key expires within 14 days"
+              description: "Rotate the key, then update GARMIN_API_KEY_EXPIRES in .env on .227 and restart the scheduler."
+      # 144000 s = 40 h -> 1296000 s = 15 days left, so quiet.
+      - eval_time: 40h
+        alertname: GarminApiKeyExpiring
+        exp_alerts: []
+
+  - interval: 1h
+    input_series:
+      # GARMIN_API_KEY_EXPIRES unset: the series does not exist at all, so the
+      # rule must be silent rather than fire on a 0.
+      - series: 'garmin_last_run_success_timestamp_seconds'
+        values: '0+3600x120'
+    alert_rule_test:
+      - eval_time: 52h
+        alertname: GarminApiKeyExpiring
+        exp_alerts: []

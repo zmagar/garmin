@@ -22,7 +22,9 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-RULES = Path(__file__).resolve().parent.parent / "monitoring" / "garmin-rules.yml"
+MONITORING = Path(__file__).resolve().parent.parent / "monitoring"
+RULES = MONITORING / "garmin-rules.yml"
+RULE_TESTS = MONITORING / "garmin-rules.test.yml"
 PACIFIC = ZoneInfo("America/Los_Angeles")
 
 
@@ -125,6 +127,58 @@ class WatchNotSyncingArithmeticTests(unittest.TestCase):
         age = age_hours(now, date(2026, 11, 23))
         self.assertAlmostEqual(age, 55.0, places=6)
         self.assertGreater(age, self.THRESHOLD_H)
+
+
+class PromtoolTestFileTests(unittest.TestCase):
+    """``garmin-rules.test.yml`` is validated by promtool on .227, not here.
+
+    What *can* be checked without promtool: that the file is there, that it points
+    at the right rule file, that it covers the three rules the phase promised, and
+    that every annotation it expects appears **verbatim** in the rules file —
+    promtool compares annotations exactly, so a one-character drift would fail on
+    .227 with a confusing message.
+    """
+
+    def setUp(self) -> None:
+        self.tests = RULE_TESTS.read_text(encoding="utf-8")
+        self.rules = RULES.read_text(encoding="utf-8")
+
+    def test_the_file_exists_and_loads_the_right_rules(self):
+        self.assertIn("rule_files:", self.tests)
+        self.assertIn("- garmin-rules.yml", self.tests)
+        self.assertIn("evaluation_interval:", self.tests)
+
+    def test_it_covers_the_three_promised_rules(self):
+        for name in (
+            "GarminWatchNotSyncing",
+            "GarminCollectorStale",
+            "GarminApiKeyExpiring",
+        ):
+            self.assertIn(f"alertname: {name}", self.tests, name)
+
+    def test_every_expected_annotation_appears_verbatim_in_the_rules(self):
+        expected = re.findall(r'^\s+(summary|description): "(.*)"$', self.tests, re.MULTILINE)
+        self.assertGreaterEqual(len(expected), 6)  # 3 rules x (summary + description)
+        for field, value in expected:
+            self.assertIn(
+                f'{field}: "{value}"',
+                self.rules,
+                f"{field} drifted from garmin-rules.yml: {value[:60]}...",
+            )
+
+    def test_it_asserts_both_quiet_and_firing(self):
+        self.assertIn("exp_alerts: []", self.tests)      # the quiet cases
+        self.assertIn("exp_alerts:\n          - exp_labels:", self.tests)  # firing
+        # The 48 h boundary is the whole point of the watch rule.
+        self.assertIn("eval_time: 40h", self.tests)      # 39 h in flight -> quiet
+        self.assertIn("eval_time: 52h", self.tests)      # 51 h stale -> firing
+
+    def test_the_verify_doc_runs_it(self):
+        doc = (
+            Path(__file__).resolve().parent.parent / "docs" / "PHASE3_VERIFY.md"
+        ).read_text(encoding="utf-8")
+        self.assertIn("test rules /m/garmin-rules.test.yml", doc)
+        self.assertIn("prom/prometheus:v3.5.0", doc)
 
 
 class InstallDocsTests(unittest.TestCase):

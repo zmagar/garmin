@@ -33,6 +33,11 @@ class FakeStore:
         self.lock_available = lock_available
         self.lock_calls = 0
         self.unlock_calls = 0
+        self.success_writes: list[object] = []
+
+    def write(self, *, last_run_success_at=None, **kwargs) -> None:
+        if last_run_success_at is not None:
+            self.success_writes.append(last_run_success_at)
 
     def try_lock(self) -> bool:
         self.lock_calls += 1
@@ -322,6 +327,15 @@ class BackfillTests(QuietLogs):
         self.assertEqual(len(self.synced), 1)
         self.assertEqual(result.stopped_at, "2026-10")
         self.assertEqual(self.normalized, 1)
+
+    def test_an_interrupted_walk_does_not_claim_a_success(self):
+        # Claiming one would hide a real outage from GarminCollectorStale for 6 h.
+        self.run_backfill(should_stop=lambda: len(self.synced) >= 1)
+        self.assertEqual(self.store.success_writes, [])
+
+    def test_a_completed_walk_records_the_success_time(self):
+        self.run_backfill(to="2026-10")
+        self.assertEqual(len(self.store.success_writes), 1)
 
     def test_the_summary_line_is_machine_readable(self):
         result = self.run_backfill(to="2026-10")
