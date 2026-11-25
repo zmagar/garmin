@@ -268,27 +268,31 @@ needs `psycopg`, `prometheus_client` or `fitdecode`.
 create, migrate and drop themselves:
 
 ```bash
-docker compose run --rm -e GARMIN_TEST_PG=1 -v "$PWD/tests:/app/tests:ro" \
+docker compose run --rm -e GARMIN_TEST_PG=1 \
+  -v "$PWD/tests:/app/tests:ro" -v "$PWD/monitoring:/app/monitoring:ro" -v "$PWD/docs:/app/docs:ro" \
   --entrypoint python collector -m unittest -v 2>&1 | tee tests-container.log
 ```
 
 ```
 Ran 377 tests in 28.4s
 
-OK (skipped=1)
+OK (skipped=2)
 ```
 
 Two things to check explicitly:
 
 ```bash
-grep -E '^OK' tests-container.log                     # OK (skipped=1)
-grep -c "skipped '" tests-container.log               # 1
-grep "skipped '" tests-container.log                  # only the FitAvailabilityTests line
+grep -E '^OK' tests-container.log                     # OK (skipped=2)
+grep "skipped '" tests-container.log | grep -v "is installed here'" \
+  && echo "UNEXPECTED SKIP" || echo "only the allowed skips"
 ```
 
-The one allowed skip is `tests.test_fit.FitAvailabilityTests` (by design, when
-`fitdecode` **is** installed). Anything else skipping means a dependency is missing
-from the image.
+Exactly two skips are allowed, both "the library is missing" tests that skip *by
+design* when the library **is** installed: `fitdecode` and `prometheus_client`
+("… is installed here"). Anything else skipping means a dependency is missing from
+the image — or, for the two `grafana_ro` login tests, that `GRAFANA_RO_PASSWORD`
+did not reach the container (add `-e GRAFANA_RO_PASSWORD` to the command).
+`monitoring/` and `docs/` are mounted because `tests/test_alerts.py` reads them.
 
 The two view modules:
 

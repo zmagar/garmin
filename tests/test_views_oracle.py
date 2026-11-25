@@ -486,26 +486,26 @@ def recompute(data: dict, config: dict | None = None, today: date | None = None)
 def load(conn, data: dict) -> None:
     """Insert the fixture the way ``normalize`` would, and refresh the views."""
     with conn.cursor() as cur:
-        cur.execute(
+        cur.executemany(
             "insert into sleep_daily (date, bedtime, wake_time, total_s, deep_s, rem_s, source_file)"
             " values (%s, %s, %s, %s, %s, %s, 'oracle')"
             " on conflict (date) do nothing",
             [(row["date"], row["bedtime"], row["wake_time"], row["total_s"],
               row["deep_s"], row["rem_s"]) for row in data["sleep"]],
         )
-        cur.execute(
+        cur.executemany(
             "insert into hrv_daily (date, last_night_avg_ms, source_file)"
             " values (%s, %s, 'oracle') on conflict (date) do nothing",
             [(row["date"], row["last_night_avg_ms"]) for row in data["hrv"]],
         )
-        cur.execute(
+        cur.executemany(
             "insert into activities (activity_id, type_key, start_time, start_time_local,"
             " duration_s, activity_training_load, source_file)"
             " values (%s, %s, %s, %s, %s, %s, 'oracle')",
             [(row["id"], row["type"], row["start"], row["local"].replace(tzinfo=None),
               row["duration"], row["load"]) for row in data["activities"]],
         )
-        cur.execute(
+        cur.executemany(
             "insert into runs (activity_id, type_key, indoor, start_time, start_time_local,"
             " duration_s, moving_duration_s, distance_m, avg_hr_bpm, max_hr_bpm,"
             " avg_speed_m_per_s, source_file)"

@@ -440,8 +440,9 @@ class DriftTests(ViewsCase):
         self.refresh()
 
         row = self.rows("select * from run_hr_drift where activity_id = 1")[0]
-        # 6 dropped for a null heart rate, 6 for a zero speed (standing still).
-        self.assertEqual(row["first_samples"] + row["second_samples"], 241 - 12)
+        # t = 0..1200: t % 200 = 0 is 7 samples (0, 200, …, 1200) with a null
+        # heart rate; t % 200 = 5 is 6 samples (5, 205, …, 1005) standing still.
+        self.assertEqual(row["first_samples"] + row["second_samples"], 241 - 13)
 
     def test_treadmill_and_short_runs_are_not_drift_tested(self):
         self.add_run(1, datetime(2026, 5, 4, 9, 0, tzinfo=LA), moving_s=1200)
