@@ -158,17 +158,30 @@ class DashboardSqlBoundaryTests(unittest.TestCase):
                     self.assertNotIn("now()::date", sql)
                     self.assertNotIn("now() ::date", sql)
 
-    def test_every_time_filter_converts_the_date_through_the_configured_zone(self):
-        """A bare date under $__timeFilter is UTC midnight, which is the day before."""
+    def test_every_time_window_converts_the_date_through_the_configured_zone(self):
+        """A bare date compared with the picker is UTC midnight, the day before."""
         counted = 0
         for name, document in dashboards().items():
             for panel, target in targets(document):
-                if "$__timeFilter" not in target["rawSql"]:
+                if "$__timeFrom()" not in target["rawSql"]:
                     continue
                 counted += 1
                 with self.subTest(f"{name}/{panel['title']}"):
-                    self.assertIn("at time zone analysis_tz()", target["rawSql"])
+                    self.assertIn("at time zone analysis_tz()) between $__timeFrom() and $__timeTo()",
+                                  target["rawSql"])
         self.assertGreaterEqual(counted, 7)
+
+    def test_no_macro_argument_contains_a_parenthesis(self):
+        # Grafana's macro regex takes the argument up to the FIRST ')': a call inside
+        # a macro (analysis_tz()) is cut in half and the query is a syntax error.
+        macro = re.compile(r"\$__\w+\(")
+        for name, document in dashboards().items():
+            for panel, target in targets(document):
+                sql = target["rawSql"]
+                for match in macro.finditer(sql):
+                    argument = sql[match.end():sql.index(")", match.end())]
+                    with self.subTest(f"{name}/{panel['title']}"):
+                        self.assertNotIn("(", argument)
 
     def test_the_sixty_day_panels_get_their_window_from_the_panel_not_the_sql(self):
         for name, document in dashboards().items():

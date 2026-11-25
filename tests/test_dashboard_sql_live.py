@@ -21,6 +21,7 @@ contain them.
 from __future__ import annotations
 
 import os
+import re
 import unittest
 from datetime import date, datetime, time as dtime, timedelta
 from zoneinfo import ZoneInfo
@@ -42,46 +43,32 @@ WINDOW = (
     (date.today() + timedelta(days=1)).isoformat() + "T00:00:00Z",
 )
 
-MACRO = "$__timeFilter("
+#: Grafana's own macro pattern (pkg/tsdb/grafana-postgresql-datasource): the
+#: argument is ``[^)]*``, so it ends at the FIRST ``)``. A balanced-parenthesis
+#: parser here once let ``$__timeFilter((... analysis_tz()))`` pass while Grafana
+#: cut it in half and every chart failed with a syntax error. Mirror Grafana, and
+#: let a macro Grafana would mangle fail here too.
+GRAFANA_MACRO = re.compile(r"\$__(\w+)\(([^)]*)\)")
 
 
 def substitute(sql: str, activity_id: int) -> str:
-    """Replace Grafana's macros with SQL PostgreSQL understands."""
-    return _replace_time_filters(sql.replace("$activity_id", str(activity_id)))
-
-
-def _replace_time_filters(sql: str) -> str:
-    """``$__timeFilter(expr)`` -> ``(expr) between '...' and '...'``.
-
-    A balanced-parenthesis scan, not a regex: the expression contains calls of its
-    own (``analysis_tz()``), and a regex would cut it short and produce SQL that
-    fails for the wrong reason.
-    """
+    """Replace Grafana's macros the way Grafana does, then the variable."""
     start, end = WINDOW
-    out: list[str] = []
-    index = 0
-    while True:
-        found = sql.find(MACRO, index)
-        if found == -1:
-            out.append(sql[index:])
-            return "".join(out)
-        out.append(sql[index:found])
-        depth = 0
-        position = found + len(MACRO) - 1
-        while position < len(sql):
-            character = sql[position]
-            if character == "(":
-                depth += 1
-            elif character == ")":
-                depth -= 1
-                if depth == 0:
-                    break
-            position += 1
-        else:
-            raise AssertionError(f"unbalanced {MACRO} in:\n{sql}")
-        expression = sql[found + len(MACRO):position]
-        out.append(f"({expression}) between '{start}' and '{end}'")
-        index = position + 1
+
+    def expand(match: re.Match) -> str:
+        name, argument = match.group(1), match.group(2)
+        if name == "timeFilter":
+            return f"{argument} BETWEEN '{start}' AND '{end}'"
+        if name == "timeFrom":
+            return f"'{start}'"
+        if name == "timeTo":
+            return f"'{end}'"
+        raise AssertionError(f"macro $__{name} is not handled by this test")
+
+    expanded = GRAFANA_MACRO.sub(expand, sql)
+    if "$__" in expanded:
+        raise AssertionError(f"unexpanded macro left in:\n{expanded}")
+    return expanded.replace("$activity_id", str(activity_id))
 
 
 class PanelSqlTests(ViewsCase):

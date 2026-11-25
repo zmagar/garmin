@@ -33,7 +33,7 @@
           "format": "time_series",
           "rawQuery": true,
           "editorMode": "code",
-          "rawSql": "select (week_start::timestamp at time zone analysis_tz()) as time,\n       outdoor_km                                 as \"outdoor\",\n       treadmill_km                               as \"treadmill\"\nfrom weekly_volume\nwhere $__timeFilter((week_start::timestamp at time zone analysis_tz()))\norder by week_start\n"
+          "rawSql": "select (week_start::timestamp at time zone analysis_tz()) as time,\n       outdoor_km                                 as \"outdoor\",\n       treadmill_km                               as \"treadmill\"\nfrom weekly_volume\nwhere (week_start::timestamp at time zone analysis_tz()) between $__timeFrom() and $__timeTo()\norder by week_start\n"
         }
       ],
       "fieldConfig": {
@@ -93,7 +93,7 @@
           "format": "time_series",
           "rawQuery": true,
           "editorMode": "code",
-          "rawSql": "select (date::timestamp at time zone analysis_tz()) as time,\n       acute_load                                 as \"acute, 7 d\",\n       chronic_load                               as \"chronic, 28 d\",\n       (select value from analysis_config\n         where key = 'readiness_acwr_min_chronic')::double precision\n                                                  as \"too little training below\"\nfrom training_load\nwhere $__timeFilter((date::timestamp at time zone analysis_tz()))\norder by date\n"
+          "rawSql": "select (date::timestamp at time zone analysis_tz()) as time,\n       acute_load                                 as \"acute, 7 d\",\n       chronic_load                               as \"chronic, 28 d\",\n       (select value from analysis_config\n         where key = 'readiness_acwr_min_chronic')::double precision\n                                                  as \"too little training below\"\nfrom training_load\nwhere (date::timestamp at time zone analysis_tz()) between $__timeFrom() and $__timeTo()\norder by date\n"
         }
       ],
       "fieldConfig": {
@@ -175,7 +175,7 @@
           "format": "time_series",
           "rawQuery": true,
           "editorMode": "code",
-          "rawSql": "select (date::timestamp at time zone analysis_tz()) as time,\n       acwr                                       as \"ACWR\",\n       (select value from analysis_config\n         where key = 'readiness_acwr_yellow')::double precision as \"yellow\",\n       (select value from analysis_config\n         where key = 'readiness_acwr_red')::double precision    as \"red\"\nfrom training_load\nwhere $__timeFilter((date::timestamp at time zone analysis_tz()))\norder by date\n"
+          "rawSql": "select (date::timestamp at time zone analysis_tz()) as time,\n       acwr                                       as \"ACWR\",\n       (select value from analysis_config\n         where key = 'readiness_acwr_yellow')::double precision as \"yellow\",\n       (select value from analysis_config\n         where key = 'readiness_acwr_red')::double precision    as \"red\"\nfrom training_load\nwhere (date::timestamp at time zone analysis_tz()) between $__timeFrom() and $__timeTo()\norder by date\n"
         }
       ],
       "fieldConfig": {
@@ -282,7 +282,7 @@
           "format": "time_series",
           "rawQuery": true,
           "editorMode": "code",
-          "rawSql": "select (local_date::timestamp at time zone analysis_tz()) as time,\n       m_per_min_per_bpm                          as \"this run\",\n       rolling_median_m_per_min_per_bpm           as \"28-day median\"\nfrom aerobic_efficiency\nwhere $__timeFilter((local_date::timestamp at time zone analysis_tz()))\norder by local_date\n"
+          "rawSql": "select (local_date::timestamp at time zone analysis_tz()) as time,\n       m_per_min_per_bpm                          as \"this run\",\n       rolling_median_m_per_min_per_bpm           as \"28-day median\"\nfrom aerobic_efficiency\nwhere (local_date::timestamp at time zone analysis_tz()) between $__timeFrom() and $__timeTo()\norder by local_date\n"
         }
       ],
       "fieldConfig": {

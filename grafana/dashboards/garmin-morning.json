@@ -122,7 +122,7 @@
           "format": "table",
           "rawQuery": true,
           "editorMode": "code",
-          "rawSql": "select array_to_string(reasons, ' \u00b7 ') as \"why\",\n       date\nfrom readiness_daily\norder by date desc\nlimit 1\n"
+          "rawSql": "select coalesce(nullif(array_to_string(reasons, ' · '), ''), 'all green') as \"why\",\n       to_char(date, 'Dy Mon DD')                                            as \"morning\"\nfrom readiness_daily\norder by date desc\nlimit 1\n"
         }
       ],
       "fieldConfig": {
@@ -130,22 +130,24 @@
           "custom": {
             "align": "auto",
             "cellOptions": {
-              "type": "auto"
+              "type": "auto",
+              "wrapText": true
             },
             "inspect": false,
-            "filterable": false
+            "filterable": false,
+            "wrapText": true
           }
         },
         "overrides": [
           {
             "matcher": {
               "id": "byName",
-              "options": "date"
+              "options": "morning"
             },
             "properties": [
               {
-                "id": "unit",
-                "value": "dateTimeAsIso"
+                "id": "custom.width",
+                "value": 110
               }
             ]
           }
@@ -456,7 +458,7 @@
           "format": "time_series",
           "rawQuery": true,
           "editorMode": "code",
-          "rawSql": "select (date::timestamp at time zone analysis_tz()) as time,\n       last_night_avg_ms                         as \"last night\",\n       week_mean_ms                              as \"7-day mean\",\n       base_mean_ms                              as \"baseline mean\",\n       base_mean_ms + base_sd_ms                 as \"mean + 1 SD\",\n       base_mean_ms - base_sd_ms                 as \"mean - 1 SD\"\nfrom hrv_vs_baseline\nwhere $__timeFilter((date::timestamp at time zone analysis_tz()))\norder by date\n"
+          "rawSql": "select (date::timestamp at time zone analysis_tz()) as time,\n       last_night_avg_ms                         as \"last night\",\n       week_mean_ms                              as \"7-day mean\",\n       base_mean_ms                              as \"baseline mean\",\n       base_mean_ms + base_sd_ms                 as \"mean + 1 SD\",\n       base_mean_ms - base_sd_ms                 as \"mean - 1 SD\"\nfrom hrv_vs_baseline\nwhere (date::timestamp at time zone analysis_tz()) between $__timeFrom() and $__timeTo()\norder by date\n"
         }
       ],
       "fieldConfig": {
@@ -547,7 +549,7 @@
           "sort": "none"
         }
       },
-      "description": "Your nightly HRV, the 7-day mean, and the baseline band as its two edges (baseline mean \u00b1 1 SD).",
+      "description": "Your nightly HRV, the 7-day mean, and the baseline band as its two edges (baseline mean ± 1 SD).",
       "timeFrom": "60d"
     },
     {
@@ -574,7 +576,7 @@
           "format": "time_series",
           "rawQuery": true,
           "editorMode": "code",
-          "rawSql": "select (date::timestamp at time zone analysis_tz()) as time,\n       resting_hr_bpm                            as \"resting HR\"\nfrom wellness_daily\nwhere $__timeFilter((date::timestamp at time zone analysis_tz()))\n  and resting_hr_bpm is not null\norder by date\n"
+          "rawSql": "select (date::timestamp at time zone analysis_tz()) as time,\n       resting_hr_bpm                            as \"resting HR\"\nfrom wellness_daily\nwhere (date::timestamp at time zone analysis_tz()) between $__timeFrom() and $__timeTo()\n  and resting_hr_bpm is not null\norder by date\n"
         }
       ],
       "fieldConfig": {
@@ -630,7 +632,7 @@
           "format": "time_series",
           "rawQuery": true,
           "editorMode": "code",
-          "rawSql": "select (date::timestamp at time zone analysis_tz()) as time,\n       bed_sd_min                                as \"bedtime SD\",\n       wake_sd_min                               as \"wake time SD\"\nfrom sleep_consistency\nwhere $__timeFilter((date::timestamp at time zone analysis_tz()))\norder by date\n"
+          "rawSql": "select (date::timestamp at time zone analysis_tz()) as time,\n       bed_sd_min                                as \"bedtime SD\",\n       wake_sd_min                               as \"wake time SD\"\nfrom sleep_consistency\nwhere (date::timestamp at time zone analysis_tz()) between $__timeFrom() and $__timeTo()\norder by date\n"
         }
       ],
       "fieldConfig": {
@@ -678,7 +680,7 @@
   },
   "timepicker": {},
   "timezone": "America/Los_Angeles",
-  "title": "Garmin \u2014 this morning",
+  "title": "Garmin — this morning",
   "uid": "garmin-morning",
   "version": 1,
   "weekStart": ""
