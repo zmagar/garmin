@@ -6,3 +6,6 @@ garmin-connect-personal-api-python==1.1.0
 # without asking.
 psycopg[binary]==3.3.9
 fitdecode==0.11.0
+
+# Phase 3: metrics endpoint and alert rules.
+prometheus-client==0.26.0

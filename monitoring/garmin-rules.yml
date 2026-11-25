@@ -1,0 +1,101 @@
+# Prometheus alert rules for the Garmin collector on .227.
+#
+# .244 has Prometheus and Grafana but no Alertmanager, so these are rules only;
+# delivery (Grafana alerting -> Home Assistant push) is Phase 5.
+#
+# .244 runs Prometheus from /opt/docker/monitoring/ with the whole ./prometheus
+# directory bind-mounted at /etc/prometheus -- so a file dropped in
+# /opt/docker/monitoring/prometheus/ is already visible inside the container.
+# No compose change, no new volume line.
+#
+# Install (from .227, which is where this repo lives):
+#   scp -P 3142 monitoring/garmin-rules.yml alex@192.168.0.244:/opt/docker/monitoring/prometheus/garmin-rules.yml
+#   # /opt/docker/monitoring/prometheus/prometheus.yml needs:
+#   #   rule_files:
+#   #     - /etc/prometheus/garmin-rules.yml
+#   #   scrape_configs:
+#   #     - job_name: garmin
+#   #       scrape_interval: 60s
+#   #       static_configs:
+#   #         - targets: ["192.168.0.227:9466"]
+#   docker exec prometheus promtool check config /etc/prometheus/prometheus.yml
+#   curl -X POST http://localhost:9091/-/reload      # --web.enable-lifecycle is on
+#
+# The rules themselves are tested by garmin-rules.test.yml (promtool):
+#   docker run --rm -v "$PWD/monitoring:/m:ro" --entrypoint promtool \
+#     prom/prometheus:v3.5.0 test rules /m/garmin-rules.test.yml
+#
+# Never `docker cp`: a copied file is lost when the container is recreated.
+# Prometheus is published on host port 9091 (9090 belongs to Cockpit); inside the
+# container it is still 9090, which is why the reload URL uses 9091.
+
+groups:
+  - name: garmin
+    rules:
+      # The collector itself: a cycle with no fatal error in any stage.
+      #
+      # The gauge is restored from collector_state at startup (a label-less Gauge
+      # reads 0, not "absent"), so a restart does not look like an outage. It
+      # still reads 0 on a truly fresh install, and if the state row cannot be read
+      # at startup (`serve` logs a warning and carries on) -- in both cases this
+      # rule firing is right: the startup cycle should set it within a minute.
+      - alert: GarminCollectorStale
+        expr: time() - garmin_last_run_success_timestamp_seconds > 6 * 3600
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No successful Garmin cycle for 6 h"
+          description: "Check 'docker compose logs scheduler' on .227, then 'curl -s 192.168.0.227:9466/metrics | grep ^garmin_'."
+
+      # Per-file problems (a 4xx for one night, an unreadable FIT). A cycle with
+      # contained failures still counts as successful, so this is the rule that
+      # names the real cause instead of GarminCollectorStale pointing at nothing.
+      - alert: GarminFilesFailing
+        expr: increase(garmin_files_failed_total[6h]) > 0
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Garmin files failing in the last 6 h"
+          description: "Contained per-file failures: {{ $value | humanize }} file(s) in 6 h. Grep the scheduler log on .227 for 'failed', then re-run 'docker compose run --rm collector run'."
+
+      # GARMIN_API_KEY_EXPIRES is set by hand (the API does not report it). When
+      # it is unset the series does not exist at all, so this rule cannot fire.
+      - alert: GarminApiKeyExpiring
+        expr: garmin_api_key_expiry_timestamp_seconds - time() < 14 * 86400
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "Garmin Personal API key expires within 14 days"
+          description: "Rotate the key, then update GARMIN_API_KEY_EXPIRES in .env on .227 and restart the scheduler."
+
+      # The collector works but the watch has not synced. 48 h, not 36 h:
+      # garmin_latest_data_timestamp_seconds{kind="sleep"} is a calendarDate pinned
+      # to UTC midnight, which in Pacific time is 16:00 the *previous* day. On a
+      # normal morning at 07:00 the newest night is yesterday's, so the age is
+      #       07:00 today - 16:00 the day before yesterday = 39 h.
+      # 36 h would therefore fire every single morning; 48 h stays quiet at 39 h
+      # and still fires on the second missed night (07:00 - 16:00 three days back
+      # = 63 h). tests/test_alerts.py pins that arithmetic.
+      - alert: GarminWatchNotSyncing
+        expr: |
+          (time() - garmin_latest_data_timestamp_seconds{kind="sleep"} > 48 * 3600)
+            and on()
+          (time() - garmin_last_run_success_timestamp_seconds < 6 * 3600)
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "Collector healthy, but no new sleep data for 48 h"
+          description: "The watch has not synced to Garmin Connect. Open the Garmin Connect app or sync the watch; the collector needs nothing."
+
+      - alert: GarminScrapeDown
+        expr: up{job="garmin"} == 0
+        for: 15m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Garmin metrics endpoint unreachable for 15 min"
+          description: "Run 'docker compose ps' on .227; the scheduler service should be running and publishing 192.168.0.227:9466."

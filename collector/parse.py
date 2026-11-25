@@ -243,8 +243,17 @@ def hrv_rows(payload: Any, source_file: str) -> list[dict[str, Any]]:
     The month response is ``{"hrvSummaries": [...], "userProfilePk": N}``; a bare
     array is accepted too, because the per-day endpoint is documented to return
     the entries unwrapped.
+
+    A month with no HRV at all (before the watch recorded it) comes back as JSON
+    ``null`` -- seen on .227 for 2023-03..05 -- and means "no rows", not a broken
+    file. ``{"hrvSummaries": null}`` is read the same way. Any other shape is
+    still a ParseError.
     """
+    if payload is None:
+        return []
     if isinstance(payload, Mapping):
+        if "hrvSummaries" in payload and payload["hrvSummaries"] is None:
+            return []
         entries = payload.get("hrvSummaries")
     else:
         entries = payload

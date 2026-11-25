@@ -141,14 +141,54 @@ Postgres 16 in its own container plus `collector migrate` / `collector normalize
 `grafana_ro` read/must-fail-delete from `.244`, `./backup-pre.sh`, and the test
 suite run both offline and inside the image.
 
-## Phase 3 — Backfill + schedule
+## Phase 3 — Backfill + schedule + metrics (built)
 
-- `collector backfill` pages activities newest → oldest until the search returns empty (expect 400–800). For daily data it uses the range endpoints in ≤ 28-day chunks, walking back until ~30 consecutive empty days. Resumes from a checkpoint table and respects spacing/429s. Expected runtime: under 1 h.
-- Scheduling: the collector container runs `sync --since yesterday` every hour (simple loop with sleep, or supercronic). Then it normalizes.
-- `/metrics` on port 9466: `garmin_last_success_timestamp`, `garmin_sync_errors_total`, `garmin_api_key_expiry_timestamp`.
-- Add the scrape job to `/opt/docker/monitoring/prometheus/prometheus.yml`. Alert if no successful sync in 6 h or the key expires within 14 days.
+Three commands on top of Phase 2, plus the state they need:
 
-**Verify:** `curl -s localhost:9466/metrics | grep garmin_` shows a fresh timestamp. Run the backfill twice and confirm the row counts don't change.
+- **`collector run`** — one cycle: a `sync` of an automatically chosen window, then
+  an incremental `normalize`. The window is
+  `min(today − 2 d, last successful sync − 1 d)`, clamped at `today − 62 d`
+  (`collector/runcycle.py::choose_since`). The 2-day floor is the Phase 1 refresh
+  window; `last success − 1 d` closes the "the collector was down for a week" gap;
+  the cap stops a long outage turning into a backfill. `last_successful_sync_date`
+  lives in `collector_state` (migration `003`), not in a file.
+- **`collector backfill [--to YYYY-MM]`** — walks months newest → oldest, starting
+  with the month before the current one, one month-scoped `sync` each and a single
+  incremental `normalize` at the end. A month is empty when its activity list is
+  empty *and* no `sleep_summaries` entry has a non-null `sleepTimeSeconds`; the walk
+  stops after 3 consecutive empty months. Resumable for free: month files already
+  on disk are skipped by `sync`'s own rules, so there is no checkpoint table.
+- **`collector serve`** — the scheduler: one cycle at startup, then hourly at
+  **minute :17** local. Single-threaded, so cycles cannot overlap; a cycle that
+  outlives its slot makes the loop log and count the skipped slot. `SIGTERM` sets
+  an event that `sync`/`normalize` see between files, so it exits within one request
+  timeout. Metrics are served on `:9466`, published on `192.168.0.227` only.
+
+Cycle semantics: `normalize` runs even when `sync` reported `failed>0` (the files
+that did arrive should load) but not after a fatal sync error. Exit `0` only when
+both stages were completely clean. `garmin_last_run_success_timestamp_seconds` is
+stricter about *fatality* than the exit code is about *completeness* — contained
+per-file failures still count as a successful cycle, and `garmin_files_failed_total`
+carries the per-file detail.
+
+Metrics (`collector/metrics.py`): `garmin_last_run_success_timestamp_seconds`,
+`garmin_last_run_attempt_timestamp_seconds`, `garmin_run_duration_seconds`,
+`garmin_run_failures_total{stage="sync"|"normalize"|"state"}`,
+`garmin_files_failed_total`, `garmin_api_requests_total`,
+`garmin_slots_skipped_total`,
+`garmin_latest_data_timestamp_seconds{kind="sleep"|"activity"}` and, only when
+`GARMIN_API_KEY_EXPIRES` is set, `garmin_api_key_expiry_timestamp_seconds`.
+Counters are mirrored in `collector_state` and re-applied at startup, so a restart
+never resets them.
+
+Alert rules: `monitoring/garmin-rules.yml` (`GarminCollectorStale`,
+`GarminFilesFailing`, `GarminApiKeyExpiring`, `GarminWatchNotSyncing`,
+`GarminScrapeDown`). Rules only — `.244` has no Alertmanager; delivery is Phase 5.
+
+**Verify:** `docs/PHASE3_VERIFY.md` — build, migrate, one cycle by hand (including
+the gap-closing and 62-day-cap demonstrations), a full backfill twice, the
+scheduler's metrics/restart/skip/shutdown behaviour, and the `.244` scrape job,
+`promtool` validation, reload and target health.
 
 ## Phase 4 — Derived metrics (SQL views)
 
@@ -229,6 +269,52 @@ garmin/                  # repo root → deployed to /opt/docker/garmin
   retries the files that failed (upserts are idempotent, so re-reading is free).
 - 2026-11-23 — **Postgres tag is `postgres:16`** (major only): 16.x minors are
   bugfix/security releases, and pinning a patch would quietly miss them.
+- 2026-11-24 — **`run` chooses its own window** (`min(today − 2 d, last success
+  − 1 d)`, capped at 62 days). One command for the scheduler and for hand runs; a
+  long outage recovers by itself instead of leaving a hole.
+- 2026-11-24 — **One collector job at a time**, enforced by a session-level
+  `pg_try_advisory_lock` (`COLLECTOR_LOCK_KEY`) held for the whole of
+  `run`/`backfill`/`normalize`. The scheduler skips the slot (logged as
+  `skipped HH:17 (another collector job holds the lock)` and counted in
+  `garmin_slots_skipped_total`); a hand-run command exits 1 with "another
+  collector job is running". `migrate` deliberately uses a different key.
+- 2026-11-24 — **Rules on `.244` need no compose change**: the whole
+  `/opt/docker/monitoring/prometheus` directory is bind-mounted, so the file is
+  `scp`-ed in place, validated with `docker exec prometheus promtool check config`
+  and reloaded with `curl -X POST http://localhost:9091/-/reload` (host 9091 →
+  container 9090). Never `docker cp`.
+- 2026-11-24 — **The success time is persisted too**
+  (`collector_state.last_run_success_at`). A label-less `prometheus_client` Gauge is
+  exported as **0**, not as "absent", so without it every scheduler restart would
+  look like a 6-hour outage to `GarminCollectorStale`. Written on every successful
+  cycle and on a clean backfill, restored into the gauge at startup with
+  `GREATEST()` on update. Only a fresh install reads 0.
+- 2026-11-24 — **The alert rules have their own unit tests**
+  (`monitoring/garmin-rules.test.yml`, `promtool test rules`): a synthetic clock
+  pins the 48 h/6 h/14 day boundaries and both quiet and firing cases, so a
+  threshold change cannot be a silent behaviour change.
+- 2026-11-24 — **`last_successful_sync_date` lives in the database**, in
+  `collector_state`, together with the counter mirrors: one state row, no file to
+  lose, no second source of truth.
+- 2026-11-24 — **Contained failures are not fatal.** `sync`/`normalize` file
+  failures still run the next stage and still fail the exit code, but they do not
+  move `garmin_last_run_success_timestamp_seconds`; `garmin_files_failed_total` and
+  `GarminFilesFailing` are the signal for a single stuck file.
+- 2026-11-24 — **A database that cannot be read gets its own label**
+  (`stage="state"`), so a dead DB is distinguishable from a wedged cycle.
+- 2026-11-24 — **The scheduler is deliberately single-threaded.** Overlap is
+  impossible by construction; a cycle that overruns logs and counts every skipped
+  slot (`garmin_slots_skipped_total`) instead of starting a second one.
+- 2026-11-24 — **:17 past the hour**, not :00: everything else on the box fires on
+  the hour, and the Garmin request has no reason to queue behind it.
+- 2026-11-24 — **Sleep cadence stays at `calendarDate` pinned to UTC midnight.**
+  Hence the watch-not-syncing rule uses 48 h, not 36 h: one night in flight reads
+  as 39 h in Pacific time.
+- 2026-11-24 — **Per-day sleep download removed.** 54 nights on `.227` were
+  identical to the summaries field for field; `raw/sleep/` is read-only legacy and
+  `normalize` still prefers it.
+- 2026-11-24 — **Dependency pins:** `prometheus-client==0.26.0`,
+  `psycopg[binary]==3.3.9`, `fitdecode==0.11.0`, `postgres:16`.
 
 ## Open questions for me
 

@@ -1,4 +1,10 @@
-# Phase 2: collector + Postgres. Grafana lives on .244 and reads the DB over the LAN.
+# Phase 3: collector + Postgres + the hourly scheduler. Grafana lives on .244.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   db:
     # Major tag on purpose: 16.x minor releases are bugfix/security only, and a
@@ -9,9 +15,9 @@ services:
       POSTGRES_DB: garmin
       POSTGRES_USER: garmin
       POSTGRES_PASSWORD: ${PG_PASSWORD:?PG_PASSWORD is not set in .env}
-    # LAN interface only -- never 0.0.0.0. Grafana on .244 connects to this, and
-    # 5432 must not be reachable from anywhere else. `docker compose up` fails on
-    # a host that does not own 192.168.0.227, which is the point.
+    # LAN interface only -- never 0.0.0.0. 5432 on the host belongs to the n8n
+    # stack, so the collector database is published on 5433; the container side
+    # stays 5432, which is what PGPORT and the healthcheck use.
     ports:
       - "192.168.0.227:5433:5432"
     volumes:
@@ -22,16 +28,19 @@ services:
       timeout: 5s
       retries: 12
       start_period: 10s
+    logging: *default-logging
 
+  # One-shot jobs:
+  #   docker compose run --rm collector {sync,run,backfill,migrate,normalize}
   collector:
     build: .
-    image: garmin-collector:phase2
+    image: garmin-collector:phase3
     working_dir: /app
     # Write raw/ and data/ as the host user so nothing ends up root-owned.
     user: "${UID:-1000}:${GID:-1000}"
     env_file:
       - .env
-    environment:
+    environment: &collector-env
       # Tuning knobs; defaults match the code, override them in .env.
       REQUEST_SPACING_S: ${REQUEST_SPACING_S:-2}
       MAX_ATTEMPTS: ${MAX_ATTEMPTS:-5}
@@ -41,7 +50,7 @@ services:
       # Bearer-token cache lives in the /data volume (the client library writes
       # it with mode 600).
       TOKEN_CACHE_FILE: /data/token.json
-      # Decides what "today" means for --until and the REFRESH_DAYS window.
+      # Decides what "today" means for the cycle window and the schedule.
       TZ: ${TZ:-America/Los_Angeles}
       # Postgres. psycopg reads these PG* names itself; they are spelled out so
       # `migrate` can report its target and a typo fails with a clear message.
@@ -50,6 +59,9 @@ services:
       PGDATABASE: garmin
       PGUSER: garmin
       PGPASSWORD: ${PG_PASSWORD:?PG_PASSWORD is not set in .env}
+      # The API never reports the key's expiry; .env does. Empty = no gauge and
+      # no GarminApiKeyExpiring rule.
+      GARMIN_API_KEY_EXPIRES: ${GARMIN_API_KEY_EXPIRES:-}
     volumes:
       - ./data:/data
       - ./raw:/app/raw
@@ -57,6 +69,37 @@ services:
       db:
         condition: service_healthy
     restart: "no"
+    logging: *default-logging
+
+  # Long-running: one `run` cycle an hour at :17 local, plus /metrics on :9466.
+  scheduler:
+    build: .
+    image: garmin-collector:phase3
+    working_dir: /app
+    user: "${UID:-1000}:${GID:-1000}"
+    command: ["serve"]
+    init: true                # tini: SIGTERM reaches python, no zombies
+    stop_grace_period: 40s    # REQUEST_TIMEOUT_S + slack, so a cycle can finish
+    env_file:
+      - .env
+    environment:
+      <<: *collector-env
+      METRICS_PORT: ${METRICS_PORT:-9466}
+    # LAN interface only -- Prometheus on .244 scrapes this.
+    ports:
+      - "192.168.0.227:9466:9466"
+    volumes:
+      # Shared with the one-shot `collector` service. Overlap is prevented, not
+      # hoped for: run/backfill/normalize take a session-level advisory lock for
+      # their whole duration, so a manual `run` during a scheduled one exits 1
+      # ("another collector job is running") and the scheduler skips the slot.
+      - ./data:/data
+      - ./raw:/app/raw
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+    logging: *default-logging
 
 volumes:
   pgdata:
