@@ -241,6 +241,7 @@ def _walk(
             month=month,
             since=start,
             until=until,
+            today=today,
             settings=settings,
             sync_fn=sync_fn,
             client_factory=client_factory,
@@ -316,6 +317,7 @@ def _sync_month(
     month: str,
     since: date,
     until: date,
+    today: date,
     settings: Any,
     sync_fn: Callable[..., Any],
     client_factory: Callable[[], Any],
@@ -339,7 +341,10 @@ def _sync_month(
                     force=False,
                     refresh_days=settings.refresh_days,
                     page_limit=settings.page_limit,
-                    today=until,
+                    # The real date, not the month's end: with today=until every
+                    # past month looked "recent" and was re-downloaded on each
+                    # backfill (seen on .227: ~7 requests per month, for nothing).
+                    today=today,
                     should_stop=should_stop,
                 )
             finally:

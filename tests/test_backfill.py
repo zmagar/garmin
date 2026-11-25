@@ -173,11 +173,13 @@ class BackfillTests(QuietLogs):
         self.store = FakeStore()
         self.metrics = FakeMonitor()
         self.synced: list[tuple[date, date]] = []
+        self.sync_today: list[date | None] = []
         self.normalized = 0
         self.months_with_data: set[str] = set()
 
     def sync_fn(self, *, since, until, raw_dir, **kwargs):
         self.synced.append((since, until))
+        self.sync_today.append(kwargs.get("today"))
         month = f"{since.year:04d}-{since.month:02d}"
         # Write what a real sync would leave behind.
         (raw_dir / "activities").mkdir(parents=True, exist_ok=True)
@@ -201,6 +203,15 @@ class BackfillTests(QuietLogs):
         )
         kwargs.update(overrides)
         return backfill(**kwargs)
+
+    def test_every_month_is_synced_with_the_real_today(self):
+        # Regression (seen on .227): backfill passed today=<the month's last day>,
+        # so each past month's tail fell inside REFRESH_DAYS, counted as "recent",
+        # and every second backfill re-downloaded ~7 files per month for nothing.
+        self.months_with_data = {"2026-10", "2026-09", "2026-08"}
+        self.run_backfill()
+        self.assertGreater(len(self.sync_today), 3)
+        self.assertEqual(set(self.sync_today), {TODAY})
 
     def test_the_walk_starts_one_month_back_and_stops_after_three_empties(self):
         result = self.run_backfill()
