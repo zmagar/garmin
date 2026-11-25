@@ -429,7 +429,8 @@ Copy the rules with `scp` — never `docker cp`, which is lost when the containe
 recreated:
 
 ```bash
-# on .227, where this repo lives
+# on the DESKTOP (git pull first): only the desktop's key is authorised on .244,
+# and .227 deliberately has none -- a compromised .227 must not reach .244.
 scp -P 3142 monitoring/garmin-rules.yml alex@192.168.0.244:/opt/docker/monitoring/prometheus/garmin-rules.yml
 ```
 
@@ -530,7 +531,8 @@ late evening, one whole missing day).
 ## 10. Secret-leak check
 
 ```bash
-grep -iE 'apikey|bearer|authorization|eyJ|password=' *.log && echo LEAK || echo ok
+# tests-container.log is excluded: its test *names* (ApiKeyExpiryTests) match 'apikey'.
+grep -iE 'apikey|bearer|authorization|eyJ|password=' $(ls *.log | grep -v tests-container) && echo LEAK || echo ok
 ```
 
 `run`/`serve` print the database target as `user@host:port/db`, never the password;
@@ -562,6 +564,7 @@ live-database tests create their own throwaway database:
 
 ```bash
 docker compose run --rm -e GARMIN_TEST_PG=1 -v "$PWD/tests:/app/tests:ro" \
+  -v "$PWD/monitoring:/app/monitoring:ro" -v "$PWD/docs:/app/docs:ro" \
   --entrypoint python collector -m unittest -v 2>&1 | tee tests-container.log
 ```
 
