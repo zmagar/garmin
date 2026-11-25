@@ -58,6 +58,7 @@ DEFAULTS = {
     "readiness_sleep_red_ratio": 0.75,
     "readiness_acwr_yellow": 1.3,
     "readiness_acwr_red": 1.5,
+    "readiness_acwr_min_chronic": 15.0,
     "hr_drift_min_duration_s": 1200.0,
 }
 
@@ -409,6 +410,7 @@ def recompute(data: dict, config: dict | None = None, today: date | None = None)
         previous_day = day - timedelta(days=1)
         load_row = load_expected.get(previous_day)
         acwr = load_row["acwr"] if load_row else None
+        chronic_prev = load_row["chronic_load"] if load_row else None
 
         if sleep_ratio is None:
             sleep_light = "unknown"
@@ -422,6 +424,8 @@ def recompute(data: dict, config: dict | None = None, today: date | None = None)
         hrv_light = band or "unknown"
 
         if acwr is None:
+            load_light = "unknown"
+        elif chronic_prev < cfg["readiness_acwr_min_chronic"]:
             load_light = "unknown"
         elif acwr > cfg["readiness_acwr_red"]:
             load_light = "red"
@@ -449,7 +453,9 @@ def recompute(data: dict, config: dict | None = None, today: date | None = None)
             reasons.append("HRV below normal range")
         elif hrv_light == "unknown":
             reasons.append("HRV no baseline yet" if hrv_row else "HRV no data")
-        if load_light != "green" and acwr is not None:
+        if load_light == "unknown" and acwr is not None:
+            reasons.append("load too little recent training to compare")
+        elif load_light != "green" and acwr is not None:
             reasons.append(f"load ratio {sql_round(acwr, 2)}")
         elif load_light == "unknown":
             reasons.append("load no baseline yet" if load_row else "load no data")
@@ -463,6 +469,7 @@ def recompute(data: dict, config: dict | None = None, today: date | None = None)
             "load_light": load_light,
             "light": light,
             "reasons": reasons,
+            "chronic_load_previous_day": chronic_prev,
         }
 
     return {
@@ -678,6 +685,29 @@ class OracleTests(LiveDatabaseCase):
             self.expected["readiness_daily"],
             reasons=True,
         )
+
+    def test_readiness_daily_with_the_load_guard_engaged(self):
+        # The fixture trains steadily (chronic never below ~39), so the stock
+        # readiness_acwr_min_chronic=15 never fires. Raise it into the fixture's range
+        # so a good share of days are guarded, and check every row again.
+        threshold = 60.0
+        self.set_config(readiness_acwr_min_chronic=threshold)
+        self.addCleanup(self.set_config, readiness_acwr_min_chronic=15)
+        config = {
+            row[0]: float(row[1])
+            for row in self.conn.execute("select key, value from analysis_config").fetchall()
+        }
+        today = self.conn.execute(
+            "select (now() at time zone 'America/Los_Angeles')::date"
+        ).fetchone()[0]
+        expected = recompute(self.data, config=config, today=today)["readiness_daily"]
+        guarded = [v for v in expected.values()
+                   if v["acwr_previous_day"] is not None
+                   and v["chronic_load_previous_day"] < threshold]
+        self.assertGreater(len(guarded), 50, "the guard barely fires; pick a higher threshold")
+        self.assertLess(len(guarded), len(expected) - 50, "the guard fires everywhere")
+        self.compare("readiness_daily", "date",
+                     self.rows("select * from readiness_daily"), expected, reasons=True)
 
     def test_the_fixture_actually_exercises_the_hard_cases(self):
         # A fixture that never crosses midnight would pass without testing anything.
