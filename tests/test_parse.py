@@ -103,6 +103,20 @@ class SleepTests(unittest.TestCase):
 
 
 class HrvTests(unittest.TestCase):
+
+    def test_an_empty_month_returned_as_null_has_no_rows(self):
+        # Garmin answers a month with no HRV (before the watch recorded it) with
+        # JSON null; seen live on .227 for 2023-03..05. That is "no rows", not a
+        # broken file, or every normalize --all would report failed= forever.
+        self.assertEqual(parse.hrv_rows(None, "hrv_summaries/2023-03.json"), [])
+        self.assertEqual(parse.hrv_rows({"hrvSummaries": None}, "hrv_summaries/2023-03.json"), [])
+
+    def test_an_unexpected_shape_is_still_an_error(self):
+        with self.assertRaises(parse.ParseError):
+            parse.hrv_rows({"somethingElse": []}, "hrv_summaries/2023-03.json")
+        with self.assertRaises(parse.ParseError):
+            parse.hrv_rows("not json structure", "hrv_summaries/2023-03.json")
+
     def payload(self) -> dict:
         return {
             "hrvSummaries": [
