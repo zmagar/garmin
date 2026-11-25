@@ -150,6 +150,35 @@ class NormalizeTestCase(QuietLogs):
             self.tree.write(f"{kind}/2024-03.json", builders[kind](*days))
 
 
+class ChangedByTableTests(NormalizeTestCase):
+    """The per-table change counts the materialized-view refresh depends on."""
+
+    def test_a_changed_table_is_reported(self):
+        self.tree.write("sleep/2024-03-04.json", fixtures.sleep_payload())
+        stats = self.load()
+        self.assertEqual(stats.changed_by_table, {"sleep_daily": 1})
+
+    def test_a_second_run_reports_no_changes(self):
+        self.tree.write("sleep/2024-03-04.json", fixtures.sleep_payload())
+        self.load()
+        stats = self.load()
+        self.assertEqual(stats.changed_by_table, {})
+
+    def test_the_per_table_counts_add_up_to_the_total(self):
+        self.tree.write("sleep/2024-03-04.json", fixtures.sleep_payload())
+        self.tree.write("sleep/2024-03-05.json",
+                        fixtures.sleep_payload(calendarDate="2024-03-05"))
+        stats = self.load()
+        self.assertEqual(sum(stats.changed_by_table.values()), stats.changed)
+        self.assertEqual(stats.changed_by_table, {"sleep_daily": 2})
+
+    def test_a_failed_file_contributes_nothing(self):
+        self.tree.write_text("sleep/2024-03-04.json", "{ truncated")
+        stats = self.load()
+        self.assertEqual(stats.failed, 1)
+        self.assertEqual(stats.changed_by_table, {})
+
+
 class FullRunTests(NormalizeTestCase):
     def populate(self) -> None:
         self.tree.write(

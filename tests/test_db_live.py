@@ -1,10 +1,7 @@
 """The database layer against the **real** ``psycopg`` and a real Postgres.
 
-Opt-in twice over: this skips unless ``psycopg`` is importable *and*
-``GARMIN_TEST_PG=1`` is set, so it can never run by accident against the
-collector's own database. It creates a throwaway ``garmin_test_<id>`` database on
-the same server, runs the real ``migrations/*.sql`` through the real
-``migrate()``, and drops the database afterwards.
+The scaffolding (scratch database, migrations, truncation, both opt-in gates) lives
+in ``tests/livedb.py``; this module is about ``collector.db`` itself.
 
 Why it exists: Phase 2 shipped a psycopg2-style call and a ``datetime``/``date``
 mix-up that fakes could not catch. ``docs/PHASE3_VERIFY.md`` runs this inside the
@@ -17,18 +14,17 @@ called without one (which only logs a warning).
 
 from __future__ import annotations
 
-import importlib.util
-import os
 import unittest
-import uuid
 from datetime import date, datetime, timedelta, timezone
 
 from collector import db
-from collector.config import DbSettings
 from collector.normalize import TABLES
-
-HAVE_PSYCOPG = importlib.util.find_spec("psycopg") is not None
-OPT_IN = os.environ.get("GARMIN_TEST_PG", "").strip() not in ("", "0", "no", "false")
+from tests.livedb import (
+    LiveDatabaseCase,
+    connect,
+    create_scratch_database,
+    drop_scratch_database,
+)
 
 SLEEP_ROW = {
     "date": date(2024, 3, 4),
@@ -63,83 +59,25 @@ ACTIVITY_ROW = {
 }
 
 
-def connect(settings: DbSettings, dbname: str | None = None, *, autocommit: bool = False):
-    import psycopg
-
-    return psycopg.connect(
-        host=settings.host,
-        port=settings.port,
-        dbname=dbname or settings.dbname,
-        user=settings.user,
-        password=settings.password or None,
-        connect_timeout=settings.connect_timeout_s,
-        autocommit=autocommit,
-    )
-
-
-def create_scratch_database(settings: DbSettings) -> str:
-    """Create an empty ``garmin_test_<id>`` database and return its name."""
-    name = f"garmin_test_{uuid.uuid4().hex[:8]}"
-    admin = connect(settings, autocommit=True)
-    try:
-        admin.execute(f'create database "{name}"')
-    finally:
-        admin.close()
-    return name
-
-
-def drop_scratch_database(settings: DbSettings, name: str) -> None:
-    admin = connect(settings, autocommit=True)
-    try:
-        admin.execute(f'drop database if exists "{name}" with (force)')
-    finally:
-        admin.close()
-
-
-@unittest.skipUnless(HAVE_PSYCOPG, "psycopg is not installed here")
-@unittest.skipUnless(OPT_IN, "set GARMIN_TEST_PG=1 to run the live database tests")
-class LiveDatabaseTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls.settings = DbSettings.from_env()
-        cls.name = create_scratch_database(cls.settings)
-        cls.addClassCleanup(drop_scratch_database, cls.settings, cls.name)
-        cls.conn = connect(cls.settings, cls.name)
-
-        def close() -> None:
-            cls.conn.close()
-
-        cls.addClassCleanup(close)
-        # No grafana_ro password: the role is cluster-wide and shared with the
-        # real database, so a test must not touch it.
-        cls.applied, cls.skipped = db.migrate(cls.conn)
-
-    #: Every table a test writes to, emptied before each test: the class shares
-    #: one scratch database, so a test must not depend on which ran before it.
-    TABLES_TO_CLEAR = (
-        "sleep_daily",
-        "hrv_daily",
-        "wellness_daily",
-        "activities",
-        "runs",
-        "run_laps",
-        "run_samples",
-        "collector_state",
-        "normalize_state",
-    )
+class LiveDatabaseTests(LiveDatabaseCase):
+    """``collector.db`` against real Postgres; one scratch DB per class."""
 
     def setUp(self) -> None:
+        super().setUp()
         self.sink = db.DbSink(self.conn)
-        self.conn.execute(
-            "truncate " + ", ".join(self.TABLES_TO_CLEAR) + " restart identity"
-        )
-        self.conn.commit()
 
     # -- migrations --------------------------------------------------------
 
     def test_the_real_migrations_apply_in_order(self):
         self.assertEqual(
-            self.applied, ["001_init", "002_grafana_ro", "003_collector_state"]
+            self.applied,
+            [
+                "001_init",
+                "002_grafana_ro",
+                "003_collector_state",
+                "004_analysis_config",
+                "005_analysis_views",
+            ],
         )
         self.assertEqual(self.skipped, [])
 

@@ -6,6 +6,7 @@
     python -m collector run                          # one cycle: sync + normalize
     python -m collector backfill [--to YYYY-MM]      # month by month, newest first
     python -m collector serve                        # hourly cycles + /metrics
+    python -m collector refresh-views [--force]      # refresh the materialized views
 
 Logs go to stderr, one line per HTTP request plus one line per stored/skipped
 file. The single machine-readable summary line goes to stdout, so
@@ -168,6 +169,22 @@ def _build_parser() -> argparse.ArgumentParser:
         help="oldest month to process (inclusive)",
     )
 
+    refresh_parser = subparsers.add_parser(
+        "refresh-views",
+        help="refresh the materialized views (run_hr_drift)",
+        description=(
+            "REFRESH MATERIALIZED VIEW CONCURRENTLY for every materialized view in "
+            "collector.db.REFRESH_TARGETS. normalize/run do this on their own when "
+            "they change a view's input tables; this command is for when they could "
+            "not, or after loading rows by hand."
+        ),
+    )
+    refresh_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="refresh even if nothing looks changed",
+    )
+
     subparsers.add_parser(
         "serve",
         help="run a cycle at startup and then hourly at :17, serving /metrics",
@@ -309,6 +326,7 @@ def _run_normalize(args: argparse.Namespace) -> int:
     )
     try:
         with db.connect(db_settings) as conn:
+            store = db.DbStateStore(conn, settings=db_settings)
             if not db.try_lock(conn):
                 # Same lock the scheduler and run/backfill take: two writers into
                 # the same tables is exactly what it exists to prevent.
@@ -328,6 +346,9 @@ def _run_normalize(args: argparse.Namespace) -> int:
             )
             if not stats.failed:
                 db.set_last_success_at(conn, started_at)
+            # Refresh after the rows are committed; the refresh itself opens its
+            # own autocommit connection (REFRESH ... CONCURRENTLY needs one).
+            _refresh_changed(store, stats)
     except _database_failures() as exc:
         log.error("normalize failed: %s", one_line(exc, FATAL_ERROR_LIMIT))
         return 1
@@ -341,6 +362,21 @@ def _run_normalize(args: argparse.Namespace) -> int:
         )
         return 1
     return 0
+
+
+def _refresh_changed(store: Any, stats: Any) -> None:
+    """Refresh the materialized views a normalize run made stale (never fatal)."""
+    changed = getattr(stats, "changed_by_table", None) or {}
+    if not changed:
+        return
+    try:
+        store.refresh_views(changed)
+    except _database_failures() as exc:
+        log.error(
+            "cannot refresh the analysis views (run `collector refresh-views "
+            "--force`): %s",
+            one_line(exc, FATAL_ERROR_LIMIT),
+        )
 
 
 def _metrics_or_none() -> tuple[Any, int]:
@@ -373,7 +409,7 @@ def _run_once(args: argparse.Namespace) -> int:
     log.info("run: target %s raw=%s", db_settings.describe(), settings.raw_dir)
     try:
         with db.connect(db_settings) as conn:
-            store = db.DbStateStore(conn)
+            store = db.DbStateStore(conn, settings=db_settings)
             state = store.read()
             metrics.restore(state.counters)
             metrics.restore_success(state.last_run_success_at)
@@ -414,7 +450,7 @@ def _run_backfill(args: argparse.Namespace) -> int:
     )
     try:
         with db.connect(db_settings) as conn:
-            store = db.DbStateStore(conn)
+            store = db.DbStateStore(conn, settings=db_settings)
             state = store.read()
             metrics.restore(state.counters)
             metrics.restore_success(state.last_run_success_at)
@@ -428,12 +464,34 @@ def _run_backfill(args: argparse.Namespace) -> int:
             # the connection is still open, so a restart cannot silently lose
             # them (`run`/`serve` write the mirrors back; backfill must too).
             db.write_state(conn, counters=metrics.snapshot())
+            # The walk ended with one normalize; refresh what it made stale.
+            _refresh_changed(store, result.normalize_stats)
     except _database_failures() as exc:
         log.error("backfill failed: %s", one_line(exc, FATAL_ERROR_LIMIT))
         return 1
 
     print(result.line(), flush=True)
     return result.exit_code
+
+
+def _run_refresh_views(args: argparse.Namespace) -> int:
+    """``collector refresh-views``: REFRESH ... CONCURRENTLY the materialized views."""
+    from . import db
+
+    db_settings = DbSettings.from_env()
+    log.info("refresh-views: target %s force=%s", db_settings.describe(), args.force)
+    try:
+        durations = db.refresh_views(db_settings, force=args.force)
+    except _database_failures() as exc:
+        log.error("refresh-views failed: %s", one_line(exc, FATAL_ERROR_LIMIT))
+        return 1
+
+    if not durations:
+        print("refresh-views: nothing to refresh", flush=True)
+        return 0
+    for view, seconds in durations.items():
+        print(f"refresh-views: {view} {round(seconds * 1000)} ms", flush=True)
+    return 0
 
 
 def _run_serve(args: argparse.Namespace) -> int:
@@ -538,6 +596,8 @@ def main(argv: list[str] | None = None) -> int:
             return _run_backfill(args)
         if args.command == "serve":
             return _run_serve(args)
+        if args.command == "refresh-views":
+            return _run_refresh_views(args)
     except ConfigError as exc:
         print(f"error: {exc}", file=sys.stderr, flush=True)
         return 1

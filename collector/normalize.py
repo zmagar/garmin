@@ -39,7 +39,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -201,6 +201,8 @@ class RunStats:
     ``failed`` the files that could not be read or parsed. A failed file never
     aborts the run. ``stopped`` records that a shutdown request ended the walk
     early (the files already written stay written; they are atomic).
+    ``changed_by_table`` is the same ``changed`` count per table, which is what
+    decides whether a materialized view needs refreshing.
     """
 
     files: int = 0
@@ -209,6 +211,7 @@ class RunStats:
     changed: int = 0
     removed: int = 0
     stopped: bool = False
+    changed_by_table: dict[str, int] = field(default_factory=dict)
 
     def line(self) -> str:
         """The one machine-readable summary line."""
@@ -333,7 +336,12 @@ def _write(
             if not rows:
                 continue
             columns, key = TABLES[table]
-            changed += sink.upsert(table, columns, key, rows)
+            table_changed = sink.upsert(table, columns, key, rows)
+            changed += table_changed
+            if table_changed:
+                stats.changed_by_table[table] = (
+                    stats.changed_by_table.get(table, 0) + table_changed
+                )
     stats.changed += changed
     stats.removed += removed
     parsed = sum(len(rows) for _table, rows in items)

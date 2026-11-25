@@ -138,6 +138,9 @@ class BackfillResult:
     oldest: str | None = None
     #: Another collector job held the lock, so the walk did nothing at all.
     busy: bool = False
+    #: The ``RunStats`` of the single normalize at the end (``None`` if it never
+    #: ran); the caller refreshes the materialized views from its change counts.
+    normalize_stats: Any = None
 
     def line(self) -> str:
         if self.busy:
@@ -384,6 +387,7 @@ def _normalize_at_the_end(
         log.error("backfill: normalize failed: %s", _one_line(exc))
         result.failed += 1
         return
+    result.normalize_stats = stats
     result.failed += int(getattr(stats, "failed", 0) or 0)
     log.info(
         "backfill: normalized files=%d rows=%d failed=%d",

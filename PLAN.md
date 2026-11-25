@@ -1,6 +1,6 @@
 # Garmin Runs & Sleep — Build Plan for Coding Agents
 
-**Owner:** Alex · **Host:** `.227` (Debian VM, Docker) · **Status:** v4, 2026-11-23 — Phases 0–2 built (Phase 2 not yet verified on `.227`)
+**Owner:** Alex · **Host:** `.227` (Debian VM, Docker) · **Status:** v5, 2026-11-24 — Phases 0–3 built and verified on `.227`, merged on `main`; Phase 4 planned (`docs/PHASE4_PLAN.md`)
 
 ## Goal
 
@@ -36,7 +36,7 @@ Garmin Personal API ──(hourly pull)──> collector (Python container)
 - **Backups (prerequisite, added 2026-11-09):** `.227` had no scheduled backups. A `.227` copy of `backup_docker_to_nas.sh` plus a systemd timer (03:30 nightly, 7-day retention) runs first, before Phase 1. Postgres is captured by `/opt/docker/garmin/backup-pre.sh` (`pg_dump -Fc`), not by copying live data files. `raw/` is the real source of truth: the DB can be rebuilt from it with `normalize`.
 - **Why `.227`:** same host as n8n and Ollama for the briefing, and keeps load and change risk off `.244` (VRRP master, 39+ containers). The collector doesn't need the GPU, so GPU passthrough problems don't affect it.
 - **Language:** Python 3.12. Libraries: `garmin-connect-personal-api-python` (Garmin's official client, Apache-2.0: token caching + endpoint wrappers), `psycopg[binary]`, `fitdecode`, `prometheus-client`, `pydantic`. **No other dependencies without asking.**
-- **DB:** Postgres 16 in its own container, data in a named volume under the stack. Not shared with n8n's Postgres. Publish 5432 on the LAN interface only; Grafana connects with a read-only `grafana_ro` role.
+- **DB:** Postgres 16 in its own container, data in a named volume under the stack. Not shared with n8n's Postgres. Published on the LAN interface only, as **`192.168.0.227:5433`** — host port 5432 already belongs to the n8n stack, so only the host port differs; inside the container it is still 5432. Grafana connects with a read-only `grafana_ro` role.
 - **Secrets:** `.env` (git-ignored) holds `GARMIN_PERSONAL_API_KEY`, `PG_PASSWORD`. Never log the key or tokens.
 
 ## Ground rules for the agent
@@ -59,7 +59,7 @@ Known from Garmin's docs and official client:
 - Base URL `https://personal.connectapi.garmin.com`. The key is exchanged for a bearer token that lasts 24 h, with no refresh tokens (request a new one). Garmin emails about a week before the key expires.
 - Endpoints exist for sleep (`/sleep-service/...`), HRV (`/hrv-service/...`), Body Battery, daily summaries, heart rate, stress, activity search/detail, and FIT download (ZIP).
 
-- [x] Generate a Personal API key (done 2026-11-09). Note its expiry date: ______
+- [x] Generate a Personal API key (done 2026-11-09). Expires **2027-11-09**; `GARMIN_API_KEY_EXPIRES` in `.env` carries it so Prometheus warns 14 days ahead.
 - [x] Run `phase0.sh` on `.227` (2026-11-09). All endpoints returned data.
 - [x] Findings written to `docs/API_NOTES.md` (2026-11-10).
 
@@ -90,7 +90,8 @@ Postgres 16 in its own container plus `collector migrate` / `collector normalize
   applied_at)`. One transaction per file (file + version row commit together), so
   re-running is a no-op and a failure leaves nothing behind.
 - **Ownership:** DB and owner role are both `garmin`; the port is published on
-  `192.168.0.227:5432` only. Grafana on `.244` connects with the read-only
+  `192.168.0.227:5433` only (5432 on the host is n8n's). Grafana on `.244`
+  connects with the read-only
   `grafana_ro` role (`CONNECT` + `USAGE` + `SELECT`, plus default privileges for
   tables created later). Its password comes from `GRAFANA_RO_PASSWORD` at migrate
   time and never appears in a SQL file.
@@ -190,7 +191,32 @@ the gap-closing and 62-day-cap demonstrations), a full backfill twice, the
 scheduler's metrics/restart/skip/shutdown behaviour, and the `.244` scrape job,
 `promtool` validation, reload and target health.
 
-## Phase 4 — Derived metrics (SQL views)
+## Phase 4 — Derived metrics (SQL views) — built
+
+> Design, formulas, windows, NULL rules and worked examples: `docs/PHASE4_PLAN.md`.
+> Verification: `docs/PHASE4_VERIFY.md`. `vo2_estimate` is dropped — from summary
+> data it is too noisy to be worth showing.
+
+Shipped as two migrations plus a refresh step:
+
+- `migrations/004_analysis_config.sql` — `analysis_config` (numeric thresholds, 16
+  keys) and `analysis_config_text` (the IANA time zone), and four helper functions
+  the views read them through: `analysis_cfg`, `analysis_tz`, `analysis_noon_minutes`
+  (minutes after local noon, so bedtimes either side of midnight are 60 minutes
+  apart) and `analysis_noon_delta`.
+- `migrations/005_analysis_views.sql` — `sleep_vs_baseline`, `sleep_consistency`,
+  `hrv_vs_baseline`, `daily_load`, `training_load`, `weekly_volume`,
+  `aerobic_efficiency`, `readiness_daily`, and the materialized `run_hr_drift` with
+  a unique index. Every column carries a `COMMENT ON` with its formula. `grafana_ro`
+  gets `SELECT` on all of them.
+- `python -m collector refresh-views [--force]` refreshes what changed; `normalize`,
+  `run`, `serve` and `backfill` do it on their own when a normalize run changed
+  `runs`/`run_samples` (the refresh needs its own autocommit connection, because
+  `REFRESH ... CONCURRENTLY` refuses to run inside a transaction).
+
+Nothing is guessed: a baseline below `min_baseline_nights` is NULL, not an estimate,
+and the readiness light has a fourth value (`unknown`) so a missing input never
+darkens it on its own.
 
 Sleep:
 - `sleep_vs_baseline`: last night vs the 28-day median for total sleep, deep+REM share, bedtime.
@@ -198,17 +224,19 @@ Sleep:
 - `hrv_vs_baseline`: overnight HRV vs the 7-day mean and the 60-day mean ± 1 SD (green/yellow/red band).
 
 Runs:
-- `weekly_volume`: km, time, number of runs per ISO week.
+- `weekly_volume`: km, time, number of runs per ISO week, outdoor and treadmill km split.
 - `training_load`: Garmin's `activityTrainingLoad` summed per day across all activities (runs + cross-training); acute (7 d) vs chronic (28 d) ratio.
 - `aerobic_efficiency`: speed ÷ avg HR on easy runs (avg HR ≤ 150 bpm, configurable). Trending up means getting fitter.
-- `hr_drift`: first-half vs second-half pace:HR ratio per run from `run_samples` (aerobic decoupling %). Outdoor runs only.
-- `vo2_estimate` (optional): our own estimate from easy-run pace vs HR, labeled as an estimate. Garmin's VO₂ max isn't available through the API.
-
-**Readiness (simple, explainable):** green when HRV is in band, sleep is ≥ 90% of baseline, and the load ratio is under 1.3; otherwise yellow/red with the reason that triggered it. Make every threshold a config value.
+- `run_hr_drift` (materialized): first-half vs second-half pace:HR ratio per outdoor run from `run_samples` (aerobic decoupling %), refreshed by `collector refresh-views`.
+**Readiness (simple, explainable):** one row per day with a light per input and an
+overall light = the worst of the three, plus `reasons text[]` in plain words
+(`'sleep 78% of usual'`). Green when HRV is in band, sleep is ≥ 90% of baseline and
+the load ratio (as of the previous day) is under 1.3. Every threshold is a row in
+`analysis_config`.
 
 ## Phase 5 — Grafana dashboards
 
-Add a Postgres datasource (`192.168.0.227:5432`, `grafana_ro`) to the existing Grafana on `.244`. Three dashboards, provisioned as JSON in `grafana/`:
+Add a Postgres datasource (`192.168.0.227:5433`, `grafana_ro`) to the existing Grafana on `.244`. Three dashboards, provisioned as JSON in `grafana/`:
 1. **This morning:** readiness light + reasons, last night's sleep vs baseline, HRV band chart (60 d), resting HR (60 d).
 2. **Runs:** weekly volume, load ratio, aerobic efficiency trend, table of recent runs with HR drift.
 3. **Run detail:** pick an activity → pace/HR/elevation over time, laps table.
