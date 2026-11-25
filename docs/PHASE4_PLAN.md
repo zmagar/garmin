@@ -1,6 +1,8 @@
 # Phase 4 — Derived numbers as SQL, plus the readiness light
 
-**Status:** proposed, awaiting approval. Nothing below is implemented yet.
+**Status:** approved 2026-11-24 and implemented. `docs/PHASE4_VERIFY.md` is the
+acceptance test; §10 records the answers and the one blocking bug that came out
+of running this plan against real Postgres before writing any of it.
 
 Scope: **views and one materialized view, a config table, and the refresh step.**
 No Grafana dashboards (Phase 5), no alert delivery, no briefing (Phase 6).
@@ -1370,58 +1372,70 @@ is produced by running the view and pasting the output.
 
 ---
 
-## 10. Questions for you (D1–D12)
+## 10. Answers (approved 2026-11-24)
 
-1. **D1** — two config tables (`analysis_config` numeric + `analysis_config_text`)
-   rather than one text column; time zone in `analysis_config_text`. OK?
-2. **D2** — baselines use the previous N **recorded** nights, not N calendar days
-   (a night without the watch does not create a hole). OK?
-3. **D3** — `min_baseline_nights` guards *every* baseline (sleep, deep+REM,
-   bedtime, HRV, sleep consistency), not just sleep. OK?
-4. **D4** — `sleep_consistency` includes the current night and needs
-   `min_baseline_nights` nights inside its 14-night window, so it starts empty and
-   fills up. OK?
-5. **D5** — HRV band uses `stddev_samp` (sample SD) with 1 SD ⇒ yellow, 2 SD ⇒ red
-   (both config). Garmin's own `baseline` object is shown nowhere yet; I can add
-   `garmin_baseline_low_ms`/`high_ms` columns as a second cross-check if you want.
-6. **D6** — `daily_load` ends at **today** (local), not at the last activity, so the
-   ACWR windows stay honest after days off. OK?
-7. **D7** — a day whose activities all lack a training load shows `load_total = 0`
-   with `load_missing_count > 0` (rather than NULL), so the ACWR arithmetic stays
-   simple and the gap is visible. OK?
-8. **D8** — `run_hr_drift` drops samples with `speed = 0` (standing still) as well as
-   NULL ones, and splits at half the **sample span** rather than
-   `moving_duration_s`. Both are judgement calls; say the word and they change.
-9. **D9** — `readiness_daily` is driven by `sleep_daily`: a day with no recorded
-   night has **no** readiness row (rather than an all-unknown row). OK?
-10. **D10** — `unknown` is a fourth light value; reasons are ordered sleep → HRV →
-    load, and the empty array means "all green". OK?
-11. **D11** — `refresh-views` uses its own autocommit connection because
-    `REFRESH … CONCURRENTLY` cannot run in a transaction block. OK?
-12. **D12** — `weekly_volume` is not zero-filled (no rows for runless weeks);
-    `daily_load` is. OK?
-13. **D13** — for **activities** I bucket by Garmin's own `start_time_local` (stored
-    local timestamp), falling back to `start_time AT TIME ZONE analysis_tz()` only
-    when it is missing; sleep and HRV use `AT TIME ZONE analysis_tz()` throughout.
-    Your rule said every local date must go through `AT TIME ZONE`, and the reason I
-    deviate for activities is the Phase 4 cross-check: Garmin Connect buckets by the
-    activity's own local date, so a run recorded while travelling lands in a
-    different week otherwise, and "our weekly km vs the app" would disagree by
-    design. It still never touches the session time zone. Say the word and I switch
-    activities to the strict `AT TIME ZONE` form.
+Approved with **D1–D4 and D6–D13 as recommended**, and **D5: yes** —
+`hrv_vs_baseline` now carries `garmin_baseline_low_ms` / `garmin_baseline_high_ms`
+next to our band, as a second cross-check.
 
----
+The review of this plan ran 004 + 005 on real Postgres 16 on top of 001–003, loaded
+~940 days of generated rows (the scripts are kept in `docs/reference/`), and
+recomputed every view independently in Python from the rules written here. All nine
+matched on every row — with one **blocking** defect:
+
+> `function analysis_noon_delta(numeric, double precision) does not exist`
+
+`percentile_cont` returns `double precision` and `analysis_noon_delta` takes
+`numeric`. Fixed by casting the medians where they meet numeric arithmetic:
+`(percentile_cont(0.5) within group (...))::numeric` in `sleep_vs_baseline` (three
+places) and `::double precision` in `aerobic_efficiency`. With that, 005 applies
+cleanly.
+
+Three other things came out of the same review and are in the implementation:
+
+* **`analysis_noon_minutes` works in whole minutes** — the seconds of the timestamp
+  are dropped, not rounded. Said so in its `COMMENT`, in §4.1's column description,
+  and a live test asserts `23:30:59 → 690`.
+* **The oracle became a test.** `tests/test_views_oracle.py` is the two reference
+  scripts turned into a live test: fixed seed, ~940 days, the same edge cases
+  (bedtimes either side of midnight, 23:xx local workouts that fall on the next UTC
+  day, missing nights and stage breakdowns, missing loads, treadmill runs, NULL and
+  zero-speed samples), with the Python recomputation compared against every view row
+  by row — including `readiness_daily.reasons`, which the reference script did not
+  check. It also asserts the fixture really exercises those cases, so it cannot
+  silently become a test of nothing.
+* **`sleep_consistency` needed its window pinned in the worked example.** The numbers
+  in §4.2 are for a 5-night window; with the production default of 14 the first six
+  nights are all inside it and the mean is 697.5, not 705. The live test sets
+  `sleep_consistency_nights = 5` explicitly.
+
+### The questions, as answered
+
+| # | Question | Answer |
+|---|---|---|
+| D1 | two config tables | as recommended: `analysis_config` numeric + `analysis_config_text` for the zone |
+| D2 | previous N **recorded** nights, not calendar days | yes |
+| D3 | `min_baseline_nights` guards every baseline | yes |
+| D4 | `sleep_consistency` includes the current night | yes |
+| D5 | Garmin's own baseline band | **added**: `garmin_baseline_low_ms` / `garmin_baseline_high_ms` |
+| D6 | `daily_load` ends at today | yes |
+| D7 | a loadless day is 0 with `load_missing_count > 0` | yes |
+| D8 | drop `speed = 0`, split at the sample-span midpoint | yes |
+| D9 | no sleep row ⇒ no readiness row | yes |
+| D10 | `unknown` as a fourth light, reasons in a fixed order | yes |
+| D11 | refresh on its own autocommit connection | yes |
+| D12 | `weekly_volume` not zero-filled | yes |
+| D13 | activities bucket by Garmin's `startTimeLocal` | yes |
 
 ## 11. What I cannot verify
 
-There is no network and no SSH from here, and **no Postgres**, so none of the SQL
-above has been executed. The offline suite proves the Python wiring; the live tests
-(§7) are the real proof and run on `.227` inside the container. Two specific risks:
+There is no network, no SSH and no Postgres on the dev machine. The SQL in §3 was
+executed on real Postgres 16 *by you* before implementation (that is what found the
+`percentile_cont` cast bug), and `tests/test_views_oracle.py` is the independent
+recomputation of the same rules. What is still unproven here:
 
-* `percentile_cont(...)` inside a lateral aggregate is standard SQL, but this is the
-  first ordered-set aggregate in the project — the worked examples will fail loudly
-  if a median is interpolated differently from what §4 assumes (they are all odd
-  counts, so no interpolation is involved, which is deliberate);
-* six views each carry their own lateral subquery per row. At a couple of thousand
-  rows that is nothing, but if `EXPLAIN ANALYZE` in `docs/PHASE4_VERIFY.md` §8
-  disagrees, the fix is one shared function per window rather than a rewrite.
+* the **timing** on the real two-year history — `docs/PHASE4_VERIFY.md` §5 is where
+  that number comes from, and six views each carry a per-row lateral window;
+* whether `activityTrainingLoad` is as complete over two years as it is in the
+  20-activity sample (§4.4 has the query);
+* the `.227` steps in `docs/PHASE4_VERIFY.md`, none of which I ran.

@@ -119,7 +119,8 @@ class StageOutcome:
 
     ``ran`` says the stage started, ``fatal`` that it could not continue at all,
     ``failed_files`` what it counted in ``failed=``, ``stopped`` that a shutdown
-    request interrupted it.
+    request interrupted it, ``changed_tables`` which tables normalize actually
+    wrote (that is what decides whether a materialized view needs refreshing).
     """
 
     ran: bool = False
@@ -130,6 +131,7 @@ class StageOutcome:
     runs: int = 0
     error: str | None = None
     stopped: bool = False
+    changed_tables: frozenset[str] = frozenset()
 
     def text(self) -> str:
         if not self.ran:
@@ -204,8 +206,9 @@ def _default_store() -> Iterator[Any]:
     """Connect for one cycle; a fresh connection keeps a long-lived scheduler sane."""
     from . import db
 
-    with db.connect(DbSettings.from_env()) as conn:
-        yield db.DbStateStore(conn)
+    settings = DbSettings.from_env()
+    with db.connect(settings) as conn:
+        yield db.DbStateStore(conn, settings=settings)
 
 
 def _default_client_factory(settings: Any) -> Callable[[], Any]:
@@ -410,6 +413,7 @@ def _cycle_locked(
         result.stopped = True
 
     if not result.normalize.fatal:
+        _refresh_views(store=store, result=result)
         _publish_latest_data(store=store, metrics=metrics)
 
     # The window only narrows when the range itself was clean: with a contained
@@ -489,7 +493,28 @@ def _normalize_stage(
         failed_files=int(getattr(stats, "failed", 0) or 0),
         written=int(getattr(stats, "rows", 0) or 0),
         stopped=bool(getattr(stats, "stopped", False)),
+        changed_tables=frozenset(getattr(stats, "changed_by_table", None) or ()),
     )
+
+
+def _refresh_views(*, store: Any, result: CycleResult) -> None:
+    """Refresh the materialized views this normalize made stale.
+
+    Not fatal: the rows are loaded and the views are only stale until the next
+    refresh, so the cycle stays green and the error line names the fix
+    (``collector refresh-views --force``).
+    """
+    stage = result.normalize
+    if stage is None or stage.fatal or not stage.changed_tables:
+        return
+    try:
+        store.refresh_views(stage.changed_tables)
+    except _FATAL_ERRORS as exc:
+        log.error(
+            "run: cannot refresh the analysis views (run `collector refresh-views "
+            "--force`): %s",
+            _one_line(exc),
+        )
 
 
 def _publish_latest_data(*, store: Any, metrics: Any) -> None:

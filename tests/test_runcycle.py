@@ -89,6 +89,7 @@ class FakeStore:
         self.lock_available = lock_available
         self.lock_calls = 0
         self.unlock_calls = 0
+        self.refreshed: list[frozenset[str]] = []
 
     def read(self):
         if self.read_error is not None:
@@ -124,6 +125,10 @@ class FakeStore:
 
     def unlock(self) -> None:
         self.unlock_calls += 1
+
+    def refresh_views(self, changed_tables=(), *, force=False):
+        self.refreshed.append(frozenset(changed_tables))
+        return {"run_hr_drift": 0.01}
 
 
 class FakeClient:
@@ -390,6 +395,62 @@ class FatalFailureTests(CycleTestCase):
         self.assertIsNone(result.success_at)
         self.assertEqual(self.metrics.named("success"), [])
         self.assertEqual(len(self.metrics.named("attempt")), 1)
+
+
+class RefreshTests(CycleTestCase):
+    """The materialized views are refreshed from the normalize stage's change counts."""
+
+    def test_run_data_changing_triggers_a_refresh(self):
+        self.normalize_stats = SimpleNamespace(
+            failed=0, rows=12, stopped=False,
+            changed_by_table={"runs": 1, "run_samples": 240},
+        )
+        result = self.run_cycle()
+
+        self.assertEqual(self.store.refreshed, [frozenset({"runs", "run_samples"})])
+        self.assertEqual(result.exit_code, 0)
+
+    def test_the_change_counts_are_passed_through_untouched(self):
+        # Deciding what is stale is the store's job (db.REFRESH_TARGETS); a sleep-only
+        # change still has to reach it, and must not be pre-filtered here.
+        self.normalize_stats = SimpleNamespace(
+            failed=0, rows=3, stopped=False, changed_by_table={"sleep_daily": 1},
+        )
+        self.run_cycle()
+        self.assertEqual(self.store.refreshed, [frozenset({"sleep_daily"})])
+
+    def test_nothing_changed_means_no_refresh(self):
+        self.normalize_stats = SimpleNamespace(failed=0, rows=0, stopped=False)
+        self.run_cycle()
+        self.assertEqual(self.store.refreshed, [])
+
+    def test_a_fatal_normalize_does_not_refresh(self):
+        def broken(**kwargs):
+            raise runcycle.SyncError("cannot read raw/")
+
+        self.run_cycle(normalize_fn=broken)
+        self.assertEqual(self.store.refreshed, [])
+
+    def test_a_failed_refresh_does_not_fail_the_cycle(self):
+        def refuse(changed_tables=(), *, force=False):
+            raise runcycle.SyncError("refresh refused")
+
+        self.store.refresh_views = refuse
+        self.normalize_stats = SimpleNamespace(
+            failed=0, rows=1, stopped=False, changed_by_table={"run_samples": 5},
+        )
+        result = self.run_cycle()
+
+        self.assertEqual(result.exit_code, 0)
+        self.assertTrue(result.success)
+
+    def test_a_contained_failure_still_refreshes_the_rows_that_loaded(self):
+        self.sync_stats = SyncStats(written=1, failed=1)
+        self.normalize_stats = SimpleNamespace(
+            failed=1, rows=4, stopped=False, changed_by_table={"runs": 1},
+        )
+        self.run_cycle()
+        self.assertEqual(self.store.refreshed, [frozenset({"runs"})])
 
 
 class LockConflictTests(CycleTestCase):

@@ -14,7 +14,8 @@ from __future__ import annotations
 import contextlib
 import logging
 import re
-from collections.abc import Mapping, Sequence
+import time
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -31,14 +32,17 @@ __all__ = [
     "DbStateStore",
     "MIGRATIONS_DIR",
     "STATE_COUNTERS",
+    "REFRESH_TARGETS",
     "UPSERT_CHUNK_ROWS",
     "connect",
+    "connect_autocommit",
     "database_errors",
     "last_success_at",
     "latest_data_epochs",
     "migrate",
     "now",
     "read_state",
+    "refresh_views",
     "set_last_success_at",
     "try_lock",
     "unlock",
@@ -65,6 +69,12 @@ _IDENTIFIER = re.compile(r"^[a-z_][a-z0-9_]*$")
 
 #: Longest error text echoed into a log line.
 _ERROR_LIMIT = 300
+
+#: Materialized views and the base tables each one reads. A refresh only happens
+#: when a normalize run actually changed one of those tables.
+REFRESH_TARGETS: Mapping[str, tuple[str, ...]] = {
+    "run_hr_drift": ("runs", "run_samples"),
+}
 
 #: Counter columns of ``collector_state``. They mirror the Prometheus counters
 #: one-for-one (``collector_state.sync_failures`` <-> ``garmin_run_failures_total
@@ -124,6 +134,68 @@ def connect(settings: DbSettings) -> Any:
         )
     except psycopg.Error as exc:
         raise DbError(f"cannot connect to {settings.describe()}: {_one_line(exc)}") from None
+
+
+def connect_autocommit(settings: DbSettings) -> Any:
+    """Open a connection that is not inside a transaction.
+
+    ``REFRESH MATERIALIZED VIEW CONCURRENTLY`` refuses to run inside a transaction
+    block, so the refresh needs its own connection -- every other call site here
+    hands around one that is in a transaction.
+    """
+    psycopg = _psycopg()
+    try:
+        return psycopg.connect(
+            host=settings.host,
+            port=settings.port,
+            dbname=settings.dbname,
+            user=settings.user,
+            password=settings.password or None,
+            application_name="garmin-collector-refresh",
+            connect_timeout=settings.connect_timeout_s,
+            autocommit=True,
+        )
+    except psycopg.Error as exc:
+        raise DbError(f"cannot connect to {settings.describe()}: {_one_line(exc)}") from None
+
+
+def refresh_views(
+    settings: DbSettings,
+    changed_tables: Collection[str] = (),
+    *,
+    force: bool = False,
+) -> dict[str, float]:
+    """Refresh the materialized views whose input tables changed.
+
+    Returns ``{view: seconds}`` for what was actually refreshed (empty when nothing
+    needed it). ``force`` refreshes every target regardless. Each refresh is logged
+    with its duration, because that number is what to watch as history grows.
+    """
+    wanted = [
+        view
+        for view, tables in REFRESH_TARGETS.items()
+        if force or set(tables) & set(changed_tables)
+    ]
+    if not wanted:
+        return {}
+
+    durations: dict[str, float] = {}
+    conn = connect_autocommit(settings)
+    try:
+        for view in wanted:
+            _guard([view], "materialized view name")
+            started = time.perf_counter()
+            try:
+                conn.execute(f"refresh materialized view concurrently {view}")
+            except database_errors() as exc:
+                raise DbError(f"refresh of {view} failed: {_one_line(exc)}") from None
+            durations[view] = time.perf_counter() - started
+            log.info(
+                "refresh-views: %s refreshed in %d ms", view, round(durations[view] * 1000)
+            )
+    finally:
+        conn.close()
+    return durations
 
 
 # --------------------------------------------------------------------------
@@ -534,8 +606,9 @@ class DbStateStore:
     be unit-tested with an in-memory double while production uses the real row.
     """
 
-    def __init__(self, conn: Any) -> None:
+    def __init__(self, conn: Any, *, settings: DbSettings | None = None) -> None:
         self._conn = conn
+        self._settings = settings
 
     def read(self) -> CollectorState:
         return read_state(self._conn)
@@ -562,6 +635,17 @@ class DbStateStore:
 
     def sink(self) -> DbSink:
         return DbSink(self._conn)
+
+    def refresh_views(
+        self, changed_tables: Collection[str] = (), *, force: bool = False
+    ) -> dict[str, float]:
+        """Refresh what the last normalize run made stale (docs/PHASE4_PLAN.md 5)."""
+        if self._settings is None:
+            raise DbError(
+                "this store was built without DbSettings, so it cannot open the "
+                "autocommit connection a materialized-view refresh needs"
+            )
+        return refresh_views(self._settings, changed_tables, force=force)
 
     def try_lock(self) -> bool:
         return try_lock(self._conn)

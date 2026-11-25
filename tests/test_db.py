@@ -163,6 +163,93 @@ class FakeConnection:
         self.commits += 1
 
 
+class DriverError(Exception):
+    """Stands in for ``psycopg.Error`` (not installed in the offline suite)."""
+
+
+class RefreshViewsTests(unittest.TestCase):
+    """``db.refresh_views``: what refreshes, and what it costs.
+
+    REFRESH ... CONCURRENTLY must not run inside a transaction, so the refresh opens
+    its own autocommit connection; that connection is faked here, and the real one
+    is exercised by ``tests/test_views_live.py``.
+    """
+
+    SETTINGS = db.DbSettings(host="h", port=1, dbname="d", user="u", password="p")
+
+    def setUp(self) -> None:
+        self.conn = FakeConnection()
+        self.closed = False
+
+        def close() -> None:
+            self.closed = True
+
+        self.conn.close = close
+        for patcher in (
+            mock.patch.object(db, "connect_autocommit", lambda settings: self.conn),
+            mock.patch.object(db, "database_errors", lambda: (DriverError,)),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_the_targets_are_declared(self):
+        self.assertEqual(db.REFRESH_TARGETS, {"run_hr_drift": ("runs", "run_samples")})
+
+    def test_a_sleep_only_change_refreshes_nothing(self):
+        self.assertEqual(db.refresh_views(self.SETTINGS, ("sleep_daily", "hrv_daily")), {})
+        self.assertEqual(self.conn.statements, [])   # no statement, not even a connection
+
+    def test_a_changed_run_table_refreshes_the_materialized_view(self):
+        durations = db.refresh_views(self.SETTINGS, ("runs", "sleep_daily"))
+        self.assertIn("run_hr_drift", durations)
+        self.assertEqual(
+            self.conn.statements, ["refresh materialized view concurrently run_hr_drift"]
+        )
+
+    def test_either_run_table_is_enough(self):
+        for table in ("runs", "run_samples"):
+            self.conn.statements.clear()
+            self.assertIn("run_hr_drift", db.refresh_views(self.SETTINGS, (table,)))
+
+    def test_force_refreshes_without_a_change_list(self):
+        self.assertIn("run_hr_drift", db.refresh_views(self.SETTINGS, force=True))
+
+    def test_the_refresh_is_timed_and_logged(self):
+        with self.assertLogs("collector.db", level="INFO") as captured:
+            durations = db.refresh_views(self.SETTINGS, ("runs",))
+        self.assertGreaterEqual(durations["run_hr_drift"], 0.0)
+        self.assertIn("refresh-views: run_hr_drift refreshed in", captured.output[0])
+        self.assertTrue(captured.output[0].rstrip().endswith("ms"))
+
+    def test_the_connection_is_closed_even_when_the_refresh_fails(self):
+        def explode(*args, **kwargs):
+            raise DriverError("no such materialized view")
+
+        self.conn.execute = explode
+        with self.assertRaises(db.DbError):
+            db.refresh_views(self.SETTINGS, ("runs",))
+        self.assertTrue(self.closed)
+
+    def test_a_failure_names_the_view(self):
+        def explode(*args, **kwargs):
+            raise DriverError("permission denied for materialized view run_hr_drift")
+
+        self.conn.execute = explode
+        with self.assertRaises(db.DbError) as caught:
+            db.refresh_views(self.SETTINGS, ("runs",))
+        self.assertIn("run_hr_drift", str(caught.exception))
+
+    def test_a_store_without_settings_refuses_to_refresh(self):
+        store = db.DbStateStore(FakeConnection())
+        with self.assertRaises(db.DbError) as caught:
+            store.refresh_views(("runs",))
+        self.assertIn("without DbSettings", str(caught.exception))
+
+    def test_a_store_with_settings_delegates(self):
+        store = db.DbStateStore(self.conn, settings=self.SETTINGS)
+        self.assertIn("run_hr_drift", store.refresh_views(("run_samples",)))
+
+
 class CollectorLockTests(unittest.TestCase):
     def setUp(self) -> None:
         self.conn = FakeConnection()
