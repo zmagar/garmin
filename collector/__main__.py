@@ -377,7 +377,7 @@ def _run_once(args: argparse.Namespace) -> int:
             state = store.read()
             metrics.restore(state.counters)
             metrics.restore_success(state.last_run_success_at)
-            result = run_cycle(settings=settings, metrics=metrics, store_factory=_fixed_store(store))
+            result = run_cycle(settings=settings, metrics=metrics, store_factory=lambda: _fixed_store(store))
     except _database_failures() as exc:
         metrics.count_failure("state")
         log.error("run failed: %s", one_line(exc, FATAL_ERROR_LIMIT))
