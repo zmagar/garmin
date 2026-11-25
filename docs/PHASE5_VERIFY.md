@@ -28,7 +28,7 @@ the panels reads a view that does not exist until `007` is applied.
 
 ```bash
 cd /opt/docker/garmin
-git status --short          # the Phase 5 files, uncommitted, as reviewed
+git fetch && git switch phase-5-grafana && git pull
 docker compose build        # migrations/007_runs_overview.sql is COPYed into the image
 docker compose run --rm collector migrate
 ```
@@ -50,7 +50,7 @@ docker compose exec -T db psql -U garmin -c \
 ```
  count
 -------
-   465
+   335      <- one row per run: the same number as `select count(*) from runs`
  t
 ```
 
@@ -184,15 +184,18 @@ sudo install -d -m 700 -o 65534 -g 65534 /opt/docker/monitoring/alertmanager/sec
 # read its own receiver.
 sudo install -o 65534 -g 65534 -m 600 /dev/null \
   /opt/docker/monitoring/alertmanager/secrets/ha_webhook_url
-sudo sh -c 'tr -d "\n" > /opt/docker/monitoring/alertmanager/secrets/ha_webhook_url' <<'EOF'
-http://192.168.0.244:8123/api/webhook/REPLACE_WITH_THE_REAL_ID
-EOF
+WEBHOOK_ID="garmin-$(openssl rand -hex 16)"
+printf 'http://192.168.0.244:8123/api/webhook/%s' "$WEBHOOK_ID" \
+  | sudo tee /opt/docker/monitoring/alertmanager/secrets/ha_webhook_url >/dev/null
+echo "webhook id for Home Assistant (batch 7): $WEBHOOK_ID"
+unset WEBHOOK_ID
 sudo ls -l /opt/docker/monitoring/alertmanager/secrets/
 ```
 
-`tr -d "\n"` because a heredoc adds a trailing newline, and `url_file` is used as
-the URL verbatim: a stray newline is a different URL. The value never appears on a
-command line, so it stays out of the shell's history. Writing into the empty file
+The id is generated here, once; copy the printed line into Home Assistant in batch 7
+(that is the only other place it exists). `printf` without `\n` because `url_file`
+is used as the URL verbatim: a trailing newline is a different URL. `tee` writes
+into the file `install` created, so the owner stays 65534. Writing into the empty file
 preserves its owner, so the result is `-rw------- 1 65534 65534`. Without the
 `install` line it would be `root root`, and every notification would fail with
 *could not read URL file*.
@@ -333,9 +336,16 @@ docker compose exec prometheus promtool check config /etc/prometheus/prometheus.
 ```bash
 cd /opt/docker/monitoring
 docker compose pull grafana alertmanager      # confirms 13.3.2 and v0.33.0 exist
-docker compose up -d --no-deps grafana prometheus alertmanager
+docker compose up -d --no-deps grafana alertmanager
+curl -s -X POST http://localhost:9091/-/reload && echo reloaded
+curl -s http://localhost:9091/api/v1/alertmanagers | grep -o '"url":"[^"]*"'
 docker compose ps
 ```
+
+Prometheus is **reloaded, not recreated**: its config directory is bind-mounted, so
+compose sees no change to the service and `up -d` would leave the old config
+running. The second `curl` must show `"url":"http://alertmanager:9093/api/v2/alerts"`
+(the IP form is fine too) — that is the proof the `alerting:` block is live.
 
 ```
 NAME                     IMAGE                          STATUS
@@ -413,9 +423,9 @@ Then open them in the browser: `http://192.168.0.244:3000/d/garmin-morning`.
 Home Assistant first, because the alerts have nothing to deliver to until it exists:
 
 > Settings → Automations → **Create automation** → ⋮ → **Edit in YAML**, and paste
-> `ha/garmin_alerts.yaml`. Replace `REPLACE_WITH_WEBHOOK_ID` with the id from the
-> automation's webhook trigger (HA generates one when you save), then put the same
-> URL into `/opt/docker/monitoring/alertmanager/secrets/ha_webhook_url`.
+> `ha/garmin_alerts.yaml`. Replace `REPLACE_WITH_WEBHOOK_ID` with the id batch 2
+> printed (`garmin-…`), and save. If you lost it:
+> `sudo cat /opt/docker/monitoring/alertmanager/secrets/ha_webhook_url` on `.244`.
 
 On `.227`:
 

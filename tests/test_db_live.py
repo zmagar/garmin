@@ -78,6 +78,7 @@ class LiveDatabaseTests(LiveDatabaseCase):
                 "004_analysis_config",
                 "005_analysis_views",
                 "006_readiness_load_guard",
+                "007_runs_overview",
             ],
         )
         self.assertEqual(self.skipped, [])

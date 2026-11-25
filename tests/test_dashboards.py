@@ -131,6 +131,13 @@ class DashboardShapeTests(unittest.TestCase):
                     self.assertTrue(target.get("rawSql", "").strip())
         self.assertGreaterEqual(seen, 18)
 
+    def test_the_readiness_stat_shows_its_text_value(self):
+        # A stat panel reduces numeric fields only unless reduceOptions.fields names
+        # the field; readiness_daily.light is text, so without this the panel reads
+        # "No data" even though the query returned a row.
+        panel = next(p for p in panels(dashboards()["garmin-morning"]) if p["title"] == "Readiness")
+        self.assertEqual(panel["options"]["reduceOptions"]["fields"], "/^light$/")
+
     def test_time_series_panels_return_a_time_column(self):
         for name, document in dashboards().items():
             for panel, target in targets(document):

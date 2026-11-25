@@ -86,7 +86,7 @@
           "calcs": [
             "lastNotNull"
           ],
-          "fields": "",
+          "fields": "/^light$/",
           "values": false
         },
         "colorMode": "background",
@@ -122,7 +122,7 @@
           "format": "table",
           "rawQuery": true,
           "editorMode": "code",
-          "rawSql": "select array_to_string(reasons, ' · ') as \"why\",\n       date\nfrom readiness_daily\norder by date desc\nlimit 1\n"
+          "rawSql": "select array_to_string(reasons, ' \u00b7 ') as \"why\",\n       date\nfrom readiness_daily\norder by date desc\nlimit 1\n"
         }
       ],
       "fieldConfig": {
@@ -547,7 +547,7 @@
           "sort": "none"
         }
       },
-      "description": "Your nightly HRV, the 7-day mean, and the baseline band as its two edges (baseline mean ± 1 SD).",
+      "description": "Your nightly HRV, the 7-day mean, and the baseline band as its two edges (baseline mean \u00b1 1 SD).",
       "timeFrom": "60d"
     },
     {
@@ -678,7 +678,7 @@
   },
   "timepicker": {},
   "timezone": "America/Los_Angeles",
-  "title": "Garmin — this morning",
+  "title": "Garmin \u2014 this morning",
   "uid": "garmin-morning",
   "version": 1,
   "weekStart": ""

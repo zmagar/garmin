@@ -153,7 +153,7 @@ class PanelSqlTests(ViewsCase):
         self.conn.commit()
 
     def add_laps(self, activity_id: int, count: int) -> None:
-        self.conn.executemany(
+        self.conn.cursor().executemany(
             "insert into run_laps (activity_id, lap_no, elapsed_s, distance_m, "
             "avg_hr_bpm, max_hr_bpm, avg_pace_s_per_km, total_ascent_m, "
             "total_descent_m, source_file) "
