@@ -171,7 +171,7 @@
     {
       "id": 3,
       "type": "stat",
-      "title": "Sleep hours",
+      "title": "Sleep",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "garmin-pg"
@@ -233,7 +233,7 @@
     {
       "id": 4,
       "type": "stat",
-      "title": "Sleep vs usual",
+      "title": "vs usual",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "garmin-pg"
@@ -302,7 +302,7 @@
     {
       "id": 5,
       "type": "stat",
-      "title": "Deep + REM vs usual",
+      "title": "Deep+REM",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "garmin-pg"
@@ -371,7 +371,7 @@
     {
       "id": 6,
       "type": "stat",
-      "title": "Bedtime vs usual",
+      "title": "Bedtime",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "garmin-pg"

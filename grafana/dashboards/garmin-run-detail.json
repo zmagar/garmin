@@ -33,7 +33,7 @@
           "format": "table",
           "rawQuery": true,
           "editorMode": "code",
-          "rawSql": "select start_time_local::date                       as \"date\",\n       round((distance_m / 1000.0)::numeric, 2)     as \"km\",\n       round((moving_duration_s / 60.0)::numeric, 1) as \"moving min\",\n       round(avg_pace_s_per_km::numeric, 0)         as \"pace\",\n       round(avg_hr_bpm::numeric, 0)                as \"avg HR\",\n       round(max_hr_bpm::numeric, 0)                as \"max HR\",\n       round(elev_gain_m::numeric, 0)               as \"elev gain m\",\n       round(avg_cadence_spm::numeric, 0)           as \"cadence spm\",\n       round(aerobic_te::numeric, 1)                as \"aerobic TE\",\n       round(activity_training_load::numeric, 0)    as \"load\",\n       type_key\nfrom runs\nwhere activity_id = $activity_id\n"
+          "rawSql": "select to_char(start_time_local, 'Dy Mon DD HH24:MI') as \"start\",\n       round((distance_m / 1000.0)::numeric, 2)     as \"km\",\n       round((moving_duration_s / 60.0)::numeric, 1) as \"moving min\",\n       to_char(make_interval(secs => round(avg_pace_s_per_km)), 'FMMI:SS') as \"pace\",\n       round(avg_hr_bpm::numeric, 0)                as \"avg HR\",\n       round(max_hr_bpm::numeric, 0)                as \"max HR\",\n       round(elev_gain_m::numeric, 0)               as \"elev gain m\",\n       round(avg_cadence_spm::numeric, 0)           as \"cadence spm\",\n       round(aerobic_te::numeric, 1)                as \"aerobic TE\",\n       round(activity_training_load::numeric, 0)    as \"load\",\n       type_key\nfrom runs\nwhere activity_id = $activity_id\n"
         }
       ],
       "fieldConfig": {
@@ -51,36 +51,12 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "date"
-            },
-            "properties": [
-              {
-                "id": "unit",
-                "value": "dateTimeAsIso"
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
               "options": "km"
             },
             "properties": [
               {
                 "id": "unit",
                 "value": "km"
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "pace"
-            },
-            "properties": [
-              {
-                "id": "unit",
-                "value": "clocks"
               }
             ]
           },
@@ -190,7 +166,7 @@
               },
               {
                 "id": "unit",
-                "value": "clocks"
+                "value": "dthms"
               },
               {
                 "id": "custom.lineWidth",
@@ -293,7 +269,7 @@
           "format": "table",
           "rawQuery": true,
           "editorMode": "code",
-          "rawSql": "select lap_no                                       as \"lap\",\n       round((distance_m / 1000.0)::numeric, 2)     as \"km\",\n       round((elapsed_s / 60.0)::numeric, 1)        as \"elapsed min\",\n       round(avg_pace_s_per_km::numeric, 0)         as \"pace\",\n       round(avg_hr_bpm::numeric, 0)                as \"avg HR\",\n       round(max_hr_bpm::numeric, 0)                as \"max HR\",\n       round(avg_cadence_spm::numeric, 0)           as \"cadence spm\",\n       total_ascent_m                               as \"ascent m\",\n       total_descent_m                              as \"descent m\"\nfrom run_laps\nwhere activity_id = $activity_id\norder by lap_no\n"
+          "rawSql": "select lap_no                                       as \"lap\",\n       round((distance_m / 1000.0)::numeric, 2)     as \"km\",\n       round((elapsed_s / 60.0)::numeric, 1)        as \"elapsed min\",\n       to_char(make_interval(secs => round(avg_pace_s_per_km)), 'FMMI:SS') as \"pace\",\n       round(avg_hr_bpm::numeric, 0)                as \"avg HR\",\n       round(max_hr_bpm::numeric, 0)                as \"max HR\",\n       round(avg_cadence_spm::numeric, 0)           as \"cadence spm\",\n       total_ascent_m                               as \"ascent m\",\n       total_descent_m                              as \"descent m\"\nfrom run_laps\nwhere activity_id = $activity_id\norder by lap_no\n"
         }
       ],
       "fieldConfig": {
@@ -317,18 +293,6 @@
               {
                 "id": "unit",
                 "value": "km"
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "pace"
-            },
-            "properties": [
-              {
-                "id": "unit",
-                "value": "clocks"
               }
             ]
           },

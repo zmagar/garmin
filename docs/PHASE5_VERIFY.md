@@ -244,6 +244,7 @@ Three edits, and nothing else:
        command:
          - --config.file=/etc/alertmanager/alertmanager.yml
          - --storage.path=/alertmanager
+         - --cluster.listen-address=      # single instance: no gossip cluster
        logging:
          driver: json-file
          options:
@@ -256,6 +257,11 @@ Three edits, and nothing else:
    ```yaml
      alertmanager_data:
    ```
+
+   `--cluster.listen-address=` (empty) turns off Alertmanager's HA cluster. Without
+   it the container crash-loops on `.244` with *unable to initialize gossip mesh …
+   no private IP address found* (seen 2026-11-25), because it looks for a private
+   address to advertise to peers it will never have.
 
    **No `ports:`** — only Prometheus needs to reach it, container to container. A
    published 9093 would put an unauthenticated UI and API on the LAN for nothing;
@@ -449,7 +455,7 @@ Compare with the browser, panel by panel:
 |---|---|
 | **This morning → Readiness** | `readiness_daily.light`, latest row (grey `no data` if the latest `light` is `unknown`) |
 | **This morning → Why** | `array_to_string(reasons, ' · ')` of the same row, and its `date` |
-| **This morning → Sleep hours / vs usual / deep+REM / bedtime** | the latest row of `sleep_vs_baseline` (`total_s/3600`, `total_ratio`, `deep_rem_ratio`, `bed_offset_delta_min`) — a stat shows `No data` when the newest night had no baseline yet, which is correct |
+| **This morning → Sleep / vs usual / Deep+REM / Bedtime** | the latest row of `sleep_vs_baseline` (`total_s/3600`, `total_ratio`, `deep_rem_ratio`, `bed_offset_delta_min`) — a stat shows `No data` when the newest night had no baseline yet, which is correct |
 | **This morning → HRV, 60 days** | the newest point is `last_night_avg_ms`; the dashed edges are `base_mean_ms ± base_sd_ms` |
 | **Runs → Weekly km** | the last three bars are the three `weekly_volume` rows, split outdoor/treadmill |
 | **Runs → Load ratio (ACWR)** | `training_load.acwr`; the "yellow" and "red" lines sit at the values in `analysis_config` (change them with `UPDATE analysis_config ...` and reload: the lines move, the JSON does not) |

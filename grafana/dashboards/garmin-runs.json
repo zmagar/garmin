@@ -351,7 +351,7 @@
           "format": "table",
           "rawQuery": true,
           "editorMode": "code",
-          "rawSql": "select r.activity_id,\n       r.local_date                                   as \"date\",\n       round(r.distance_km::numeric, 2)               as \"km\",\n       round(r.avg_pace_s_per_km::numeric, 0)         as \"pace\",\n       round(r.avg_hr_bpm::numeric, 0)                as \"avg HR\",\n       round(r.activity_training_load::numeric, 0)    as \"load\",\n       round(r.drift_pct::numeric, 1)                 as \"drift %\",\n       r.indoor                                       as \"treadmill\",\n       (extract(epoch from (r.start_time_local at time zone analysis_tz())) * 1000)::bigint - 60000\n                                                      as \"from_ms\",\n       (extract(epoch from (r.start_time_local at time zone analysis_tz())) * 1000\n        + coalesce(r.moving_duration_s, 0) * 1000)::bigint + 60000\n                                                      as \"to_ms\"\nfrom runs_overview r\nwhere r.start_time_local is not null\norder by r.start_time_local desc\nlimit 20\n"
+          "rawSql": "select r.activity_id,\n       to_char(r.local_date, 'Dy Mon DD')          as \"date\",\n       round(r.distance_km::numeric, 2)               as \"km\",\n       to_char(make_interval(secs => round(r.avg_pace_s_per_km)), 'FMMI:SS') as \"pace\",\n       round(r.avg_hr_bpm::numeric, 0)                as \"avg HR\",\n       round(r.activity_training_load::numeric, 0)    as \"load\",\n       round(r.drift_pct::numeric, 1)                 as \"drift %\",\n       r.indoor                                       as \"treadmill\",\n       (extract(epoch from (r.start_time_local at time zone analysis_tz())) * 1000)::bigint - 60000\n                                                      as \"from_ms\",\n       (extract(epoch from (r.start_time_local at time zone analysis_tz())) * 1000\n        + coalesce(r.moving_duration_s, 0) * 1000)::bigint + 60000\n                                                      as \"to_ms\"\nfrom runs_overview r\nwhere r.start_time_local is not null\norder by r.start_time_local desc\nlimit 20\n"
         }
       ],
       "fieldConfig": {
@@ -381,30 +381,6 @@
               {
                 "id": "custom.hidden",
                 "value": true
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "date"
-            },
-            "properties": [
-              {
-                "id": "unit",
-                "value": "dateTimeAsIso"
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "pace"
-            },
-            "properties": [
-              {
-                "id": "unit",
-                "value": "clocks"
               }
             ]
           },
