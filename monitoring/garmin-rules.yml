@@ -9,7 +9,7 @@
 # No compose change, no new volume line.
 #
 # Install (from .227, which is where this repo lives):
-#   scp monitoring/garmin-rules.yml .244:/opt/docker/monitoring/prometheus/garmin-rules.yml
+#   scp -P 3142 monitoring/garmin-rules.yml alex@192.168.0.244:/opt/docker/monitoring/prometheus/garmin-rules.yml
 #   # /opt/docker/monitoring/prometheus/prometheus.yml needs:
 #   #   rule_files:
 #   #     - /etc/prometheus/garmin-rules.yml

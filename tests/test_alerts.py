@@ -191,7 +191,7 @@ class InstallDocsTests(unittest.TestCase):
         # The whole ./prometheus directory is bind-mounted, so no compose change.
         self.assertIn("/opt/docker/monitoring/prometheus/garmin-rules.yml", self.text)
         self.assertIn("/etc/prometheus/garmin-rules.yml", self.text)
-        self.assertIn("scp monitoring/garmin-rules.yml", self.text)
+        self.assertIn("scp -P 3142 monitoring/garmin-rules.yml alex@192.168.0.244:", self.text)
 
     def test_never_docker_cp(self):
         self.assertIn("Never `docker cp`", self.text)

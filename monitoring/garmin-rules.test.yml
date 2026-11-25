@@ -16,6 +16,11 @@
 #     successes keep arriving;
 #   * GarminApiKeyExpiring fires with 13 days left, is quiet with 15, and is silent
 #     (no series at all) when GARMIN_API_KEY_EXPIRES is unset.
+#
+# Every scenario samples once a MINUTE, even when the story is told in hours:
+# PromQL only sees a sample for 5 minutes (the lookback delta), so an hourly
+# series is absent for 55 minutes of each hour, every `for:` timer restarts, and
+# an alert that should fire never does -- while the "quiet" checks still pass.
 rule_files:
   - garmin-rules.yml
 
@@ -52,15 +57,15 @@ tests:
 
   # ------------------------------------------------------------- watch ------
   # 1h resolution: the rule's `for` is 1h, and every age below is a whole hour.
-  - interval: 1h
+  - interval: 1m
     input_series:
       # Newest sleep sample: 1 hour after the epoch, i.e. frozen. The age is
       # whatever time() has grown to since.
       - series: 'garmin_latest_data_timestamp_seconds{kind="sleep"}'
-        values: '3600x60'
+        values: '3600x3600'
       # The collector is healthy: a success every hour.
       - series: 'garmin_last_run_success_timestamp_seconds'
-        values: '0+3600x60'
+        values: '0+60x3600'
     alert_rule_test:
       # A normal morning: 144000 - 3600 = 140400 s = 39 h in flight -> quiet.
       # (39 h is exactly what a 07:00 Pacific check reads on a normal day; a 36 h
@@ -75,19 +80,20 @@ tests:
         exp_alerts:
           - exp_labels:
               severity: warning
+              kind: sleep   # carried over from the left-hand side of `and on()`
             exp_annotations:
               summary: "Collector healthy, but no new sleep data for 48 h"
               description: "The watch has not synced to Garmin Connect. Open the Garmin Connect app or sync the watch; the collector needs nothing."
 
-  - interval: 1h
+  - interval: 1m
     input_series:
       # Sleep is 51 h stale, but so is the collector: GarminCollectorStale owns
       # this situation. The `and on()` clause keeps the watch rule quiet so the
       # page names the right cause.
       - series: 'garmin_latest_data_timestamp_seconds{kind="sleep"}'
-        values: '3600x60'
+        values: '3600x3600'
       - series: 'garmin_last_run_success_timestamp_seconds'
-        values: '0x60'
+        values: '0x3600'
     alert_rule_test:
       - eval_time: 52h
         alertname: GarminWatchNotSyncing
@@ -95,10 +101,10 @@ tests:
 
   # ------------------------------------------------------------ api key -----
   # Expiry at 1440000 s (400 h after the epoch).
-  - interval: 1h
+  - interval: 1m
     input_series:
       - series: 'garmin_api_key_expiry_timestamp_seconds'
-        values: '1440000x120'
+        values: '1440000x7200'
     alert_rule_test:
       # 316800 s = 88 h -> 1440000 - 316800 = 1123200 s = 13 days left < 14.
       - eval_time: 88h
@@ -114,12 +120,12 @@ tests:
         alertname: GarminApiKeyExpiring
         exp_alerts: []
 
-  - interval: 1h
+  - interval: 1m
     input_series:
       # GARMIN_API_KEY_EXPIRES unset: the series does not exist at all, so the
       # rule must be silent rather than fire on a 0.
       - series: 'garmin_last_run_success_timestamp_seconds'
-        values: '0+3600x120'
+        values: '0+60x7200'
     alert_rule_test:
       - eval_time: 52h
         alertname: GarminApiKeyExpiring

@@ -430,7 +430,7 @@ recreated:
 
 ```bash
 # on .227, where this repo lives
-scp monitoring/garmin-rules.yml .244:/opt/docker/monitoring/prometheus/garmin-rules.yml
+scp -P 3142 monitoring/garmin-rules.yml alex@192.168.0.244:/opt/docker/monitoring/prometheus/garmin-rules.yml
 ```
 
 `/opt/docker/monitoring/prometheus/prometheus.yml` needs two additions:
@@ -570,21 +570,21 @@ Expect:
 ```
 Ran 298 tests in 3.1s
 
-OK (skipped=1)
+OK (skipped=2)
 ```
 
-**Exactly one skip is allowed in the container**:
-`tests.test_fit.FitAvailabilityTests.test_a_missing_fitdecode_is_reported_as_a_parse_error`,
-which skips *by design* when `fitdecode` **is** installed. Any other skip means a
-dependency is missing from the image — fix the image, not the test. Check it
-explicitly:
+**Exactly two skips are allowed in the container**, both "the library is
+missing" tests that skip *by design* when the library **is** installed:
+`FitAvailabilityTests` ("fitdecode is installed here") and the
+`prometheus_client` one in `tests/test_metrics.py` ("prometheus_client is
+installed here"). Any other skip means a dependency is missing from the image —
+fix the image, not the test. Check it explicitly:
 
 ```bash
-grep -E '^OK|^FAILED' tests-container.log          # "OK (skipped=1)"
-grep -c "skipped '" tests-container.log            # 1
-grep "skipped '" tests-container.log               # must be the FitAvailabilityTests line
-grep "skipped '" tests-container.log | grep -v FitAvailabilityTests \
-  && echo "UNEXPECTED SKIP" || echo "only the allowed skip"
+grep -E '^OK|^FAILED' tests-container.log          # "OK (skipped=2)"
+grep -c "skipped '" tests-container.log            # 2
+grep "skipped '" tests-container.log | grep -v "is installed here'" \
+  && echo "UNEXPECTED SKIP" || echo "only the allowed skips"
 ```
 
 (Without `-e GARMIN_TEST_PG=1` the 14 `test_db_live` tests skip as well, which is

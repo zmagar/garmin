@@ -285,7 +285,9 @@ class LiveDatabaseTests(unittest.TestCase):
         state = db.read_state(self.conn)
         self.assertIsNotNone(state.last_run_success_at)
         self.assertEqual(state.last_run_success_at, when)
-        self.assertEqual(state.last_run_success_at.tzinfo, timezone.utc)
+        # psycopg returns timestamptz in the *session* time zone (UTC in the
+        # postgres image, the host zone elsewhere); what matters is the instant.
+        self.assertIsNotNone(state.last_run_success_at.tzinfo)
 
         # A None leaves it alone, an older value cannot drag it back, a newer one
         # does move it.
@@ -348,6 +350,9 @@ class LiveDatabaseTests(unittest.TestCase):
     # -- latest data -------------------------------------------------------
 
     def test_latest_data_does_not_depend_on_the_session_timezone(self):
+        # setUp truncates every table, so this test inserts its own night.
+        columns, key = TABLES["sleep_daily"]
+        self.sink.upsert("sleep_daily", columns, key, [SLEEP_ROW])
         columns, key = TABLES["activities"]
         self.sink.upsert("activities", columns, key, [ACTIVITY_ROW])
 
