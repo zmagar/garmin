@@ -571,6 +571,55 @@ class ReadinessTests(ViewsCase):
         self.assertEqual(after["load_light"], "green")
         self.assertNotIn("load ratio 1.33", after["reasons"])
 
+    def test_a_tiny_chronic_base_is_not_rated(self):
+        # A comeback after a layoff: the ratio is real, but the base is too small to
+        # mean anything, so load goes unknown (never darkens the light) with its own reason.
+        self.set_config(readiness_acwr_min_chronic=200)       # chronic here is 112.5
+        row = self.rows("select * from readiness_daily where date = %s", (date(2026, 1, 6),))[0]
+        self.assertAlmostEqual(row["chronic_load_previous_day"], 112.5, places=6)
+        self.assertAlmostEqual(row["acwr_previous_day"], 150.0 / 112.5, places=6)
+        self.assertEqual(row["load_light"], "unknown")
+        self.assertIn("load too little recent training to compare", row["reasons"])
+        self.assertNotIn("load ratio 1.33", row["reasons"])
+
+    def test_the_min_chronic_guard_is_strictly_below(self):
+        self.set_config(readiness_acwr_min_chronic=112.5)     # equal: still rated
+        row = self.rows("select * from readiness_daily where date = %s", (date(2026, 1, 6),))[0]
+        self.assertEqual(row["load_light"], "yellow")
+        self.assertIn("load ratio 1.33", row["reasons"])
+
+
+class ComebackAfterLayoffTests(ViewsCase):
+    """The case that caught this on .227 (2026-11-24): a few runs in October, two
+    weeks off, then one easy 5 km run gave ACWR 1.56 then 2.64 and a red morning."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        # Two runs ~4 weeks earlier, nothing after, then one comeback run.
+        for activity_id, day, load in ((1, date(2026, 1, 2), 90.0),
+                                       (2, date(2026, 1, 4), 75.0),
+                                       (3, date(2026, 2, 2), 108.5)):
+            self.add_activity(activity_id, datetime.combine(day, time(7, 0), tzinfo=LA), load=load)
+        self.add_sleep(date(2026, 2, 3), 27000)
+
+    def row(self):
+        return self.rows("select * from readiness_daily where date = %s", (date(2026, 2, 3),))[0]
+
+    def test_the_ratio_itself_is_still_red_territory(self):
+        tl = self.rows("select * from training_load where date = %s", (date(2026, 2, 2),))[0]
+        self.assertGreater(tl["acwr"], 1.5)          # 15.5 / 3.875: only the comeback run is in the 28-day window
+        self.assertLess(tl["chronic_load"], 15)
+
+    def test_readiness_does_not_go_red_on_the_comeback_run(self):
+        row = self.row()
+        self.assertEqual(row["load_light"], "unknown")
+        self.assertNotEqual(row["light"], "red")
+        self.assertIn("load too little recent training to compare", row["reasons"])
+
+    def test_without_the_guard_it_would_have_been_red(self):
+        self.set_config(readiness_acwr_min_chronic=0)
+        self.assertEqual(self.row()["load_light"], "red")
+
 
 class ConfigAndFunctionTests(ViewsCase):
     def test_analysis_noon_minutes_and_delta(self):

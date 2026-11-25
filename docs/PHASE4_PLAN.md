@@ -70,6 +70,7 @@ column is the same problem in disguise.
 | `readiness_sleep_red_ratio` | 0.75 | `readiness_daily` | below ⇒ red |
 | `readiness_acwr_yellow` | 1.3 | `readiness_daily` | above ⇒ yellow |
 | `readiness_acwr_red` | 1.5 | `readiness_daily` | above ⇒ red |
+| `readiness_acwr_min_chronic` | 15 | `readiness_daily` | yesterday's 28-day avg load below this ⇒ load unknown, "too little recent training to compare" (migration 006, added after the 2026-11 comeback run went red) |
 | `hr_drift_min_duration_s` | 1200 | `run_hr_drift` | shorter runs are not drift-tested |
 
 `analysis_config_text` holds exactly one row: `time_zone = 'America/Los_Angeles'`.

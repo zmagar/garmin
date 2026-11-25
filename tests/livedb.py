@@ -61,6 +61,7 @@ DEFAULT_CONFIG: dict[str, str] = {
     "readiness_sleep_red_ratio": "0.75",
     "readiness_acwr_yellow": "1.3",
     "readiness_acwr_red": "1.5",
+    "readiness_acwr_min_chronic": "15",
     "hr_drift_min_duration_s": "1200",
 }
 
