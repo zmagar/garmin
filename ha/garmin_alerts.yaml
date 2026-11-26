@@ -1,0 +1,45 @@
+# Garmin alerts on the phone.
+#
+# Prometheus (on .244) fires the rules in monitoring/garmin-rules.yml, Alertmanager
+# posts the group to this webhook, and this automation forwards it to the phone.
+# Paste this into Home Assistant; the webhook id is a PLACEHOLDER here on purpose.
+# The real one exists in exactly two places: Home Assistant's own storage, and
+# /opt/docker/monitoring/alertmanager/secrets/ha_webhook_url on .244 (mode 600).
+#
+# local_only: true means Home Assistant refuses the request unless it comes from a
+# private address. Alertmanager runs on the same host, so its request arrives from
+# the docker gateway (private) and is accepted -- a public caller is not.
+#
+# The templates read only what Alertmanager's webhook payload actually sends:
+# status, alerts[].status, alerts[].labels.alertname, alerts[].annotations.summary.
+# tests/test_ha_automation.py enforces that.
+
+alias: Garmin alerts to phone
+description: >-
+  Receives Alertmanager webhook payloads for the Prometheus Garmin rules and
+  forwards them to the phone. Replace the webhook id with the one from Home
+  Assistant's webhook trigger; keep it out of the repository.
+trigger:
+  - platform: webhook
+    webhook_id: REPLACE_WITH_WEBHOOK_ID
+    allowed_methods:
+      - POST
+    local_only: true
+variables:
+  alerts: "{{ trigger.json.alerts | default([], true) }}"
+  names: >-
+    {{ trigger.json.alerts | default([], true)
+       | map(attribute='labels.alertname') | unique | join(', ') }}
+action:
+  - service: notify.mobile_app_alex_s_iphone_16
+    data:
+      title: "Garmin: {{ names if names else 'alert' }}"
+      message: >-
+        {%- for alert in alerts -%}
+        {%- set resolved = (trigger.json.status | default('firing')) == 'resolved'
+                            or (alert.status | default('firing')) == 'resolved' -%}
+        {{ 'resolved: ' if resolved else '' }}{{ alert.annotations.summary | default(alert.labels.alertname) }}
+        {%- if not loop.last %} · {% endif -%}
+        {%- endfor -%}
+mode: queued
+max: 10

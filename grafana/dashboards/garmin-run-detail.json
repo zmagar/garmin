@@ -1,0 +1,404 @@
+{
+  "annotations": {
+    "list": []
+  },
+  "description": null,
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "id": 1,
+      "type": "table",
+      "title": "Summary",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "garmin-pg"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "garmin-pg"
+          },
+          "format": "table",
+          "rawQuery": true,
+          "editorMode": "code",
+          "rawSql": "select to_char(start_time_local, 'Dy Mon DD HH24:MI') as \"start\",\n       round((distance_m / 1000.0)::numeric, 2)     as \"km\",\n       round((moving_duration_s / 60.0)::numeric, 1) as \"moving min\",\n       to_char(make_interval(secs => round(avg_pace_s_per_km)), 'FMMI:SS') as \"pace\",\n       round(avg_hr_bpm::numeric, 0)                as \"avg HR\",\n       round(max_hr_bpm::numeric, 0)                as \"max HR\",\n       round(elev_gain_m::numeric, 0)               as \"elev gain m\",\n       round(avg_cadence_spm::numeric, 0)           as \"cadence spm\",\n       round(aerobic_te::numeric, 1)                as \"aerobic TE\",\n       round(activity_training_load::numeric, 0)    as \"load\",\n       type_key\nfrom runs\nwhere activity_id = $activity_id\n"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            },
+            "inspect": false,
+            "filterable": false
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "km"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "km"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "avg HR"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "bpm"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "max HR"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "bpm"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "elev gain m"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "lengthm"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false,
+          "reducer": [
+            "sum"
+          ],
+          "countRows": false,
+          "fields": ""
+        },
+        "sortBy": []
+      },
+      "description": "What Garmin recorded for this run (runs table)."
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Pace and heart rate",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "garmin-pg"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 24,
+        "x": 0,
+        "y": 5
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "garmin-pg"
+          },
+          "format": "time_series",
+          "rawQuery": true,
+          "editorMode": "code",
+          "rawSql": "select (r.start_time + make_interval(secs => s.t_s)) as time,\n       case when s.speed_m_per_s > 0\n            then 1000.0 / s.speed_m_per_s end       as \"pace\",\n       s.hr_bpm                                     as \"HR\"\nfrom run_samples s\njoin runs r using (activity_id)\nwhere s.activity_id = $activity_id\norder by s.t_s\n"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bpm",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true,
+            "axisPlacement": "auto",
+            "axisLabel": ""
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "pace"
+            },
+            "properties": [
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              },
+              {
+                "id": "unit",
+                "value": "dthms"
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 2
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "description": "run_samples every 5 s. Pace is on the right axis, in min/km; a standing sample is a gap, not a spike."
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Elevation",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "garmin-pg"
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 24,
+        "x": 0,
+        "y": 14
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "garmin-pg"
+          },
+          "format": "time_series",
+          "rawQuery": true,
+          "editorMode": "code",
+          "rawSql": "select (r.start_time + make_interval(secs => s.t_s)) as time,\n       s.altitude_m                                 as \"elevation m\"\nfrom run_samples s\njoin runs r using (activity_id)\nwhere s.activity_id = $activity_id\norder by s.t_s\n"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "lengthm",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 25,
+            "showPoints": "never",
+            "spanNulls": true,
+            "axisPlacement": "auto",
+            "axisLabel": ""
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 4,
+      "type": "table",
+      "title": "Laps",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "garmin-pg"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 20
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "garmin-pg"
+          },
+          "format": "table",
+          "rawQuery": true,
+          "editorMode": "code",
+          "rawSql": "select lap_no                                       as \"lap\",\n       round((distance_m / 1000.0)::numeric, 2)     as \"km\",\n       round((elapsed_s / 60.0)::numeric, 1)        as \"elapsed min\",\n       to_char(make_interval(secs => round(avg_pace_s_per_km)), 'FMMI:SS') as \"pace\",\n       round(avg_hr_bpm::numeric, 0)                as \"avg HR\",\n       round(max_hr_bpm::numeric, 0)                as \"max HR\",\n       round(avg_cadence_spm::numeric, 0)           as \"cadence spm\",\n       total_ascent_m                               as \"ascent m\",\n       total_descent_m                              as \"descent m\"\nfrom run_laps\nwhere activity_id = $activity_id\norder by lap_no\n"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            },
+            "inspect": false,
+            "filterable": false
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "km"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "km"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "avg HR"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "bpm"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "max HR"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "bpm"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "ascent m"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "lengthm"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "descent m"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "lengthm"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false,
+          "reducer": [
+            "sum"
+          ],
+          "countRows": false,
+          "fields": ""
+        },
+        "sortBy": []
+      },
+      "description": "Auto laps Garmin recorded (run_laps)."
+    }
+  ],
+  "refresh": "5m",
+  "schemaVersion": 39,
+  "tags": [
+    "garmin"
+  ],
+  "templating": {
+    "list": [
+      {
+        "name": "activity_id",
+        "label": "Run",
+        "type": "query",
+        "datasource": {
+          "type": "grafana-postgresql-datasource",
+          "uid": "garmin-pg"
+        },
+        "query": {
+          "refId": "standardVariableQuery",
+          "query": "select coalesce(r.local_date::text || ' · '\n                || round(r.distance_km::numeric, 2)::text || ' km',\n                r.activity_id::text) as __text,\n       r.activity_id::text             as __value\nfrom runs_overview r\nwhere r.start_time_local is not null\norder by r.start_time_local desc\nlimit 50\n"
+        },
+        "refresh": 1,
+        "includeAll": false,
+        "multi": false,
+        "sort": 0,
+        "hide": 0,
+        "options": [],
+        "current": {}
+      }
+    ]
+  },
+  "time": {
+    "from": "now-7d",
+    "to": "now"
+  },
+  "timepicker": {},
+  "timezone": "America/Los_Angeles",
+  "title": "Garmin — run detail",
+  "uid": "garmin-run-detail",
+  "version": 1,
+  "weekStart": ""
+}

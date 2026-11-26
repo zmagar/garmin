@@ -1,6 +1,6 @@
 # Garmin Runs & Sleep — Build Plan for Coding Agents
 
-**Owner:** Alex · **Host:** `.227` (Debian VM, Docker) · **Status:** v5, 2026-11-24 — Phases 0–3 built and verified on `.227`, merged on `main`; Phase 4 planned (`docs/PHASE4_PLAN.md`)
+**Owner:** Alex · **Host:** `.227` (Debian VM, Docker) · **Status:** v7, 2026-11-26 — Phases 0–5 built and verified live (`.227` + `.244`, alerts reach the iPhone); Phase 6 next
 
 ## Goal
 
@@ -234,12 +234,40 @@ overall light = the worst of the three, plus `reasons text[]` in plain words
 the load ratio (as of the previous day) is under 1.3. Every threshold is a row in
 `analysis_config`.
 
-## Phase 5 — Grafana dashboards
+## Phase 5 — Grafana dashboards + alert delivery — built, verified 2026-11-26
 
-Add a Postgres datasource (`192.168.0.227:5433`, `grafana_ro`) to the existing Grafana on `.244`. Three dashboards, provisioned as JSON in `grafana/`:
-1. **This morning:** readiness light + reasons, last night's sleep vs baseline, HRV band chart (60 d), resting HR (60 d).
-2. **Runs:** weekly volume, load ratio, aerobic efficiency trend, table of recent runs with HR drift.
-3. **Run detail:** pick an activity → pace/HR/elevation over time, laps table.
+> Every panel and its SQL: `docs/PHASE5_PLAN.md` (approved 2026-11-25).
+> Verification, batch by batch: `docs/PHASE5_VERIFY.md`. The alert rules stay in
+> `monitoring/garmin-rules.yml`, the single source of truth — nothing here
+> re-creates them as Grafana alerts.
+
+Grafana on `.244` gets the Postgres datasource (`192.168.0.227:5433`, `grafana_ro`)
+and three dashboards, provisioned from files so an edit in the browser is discarded
+on the next scan:
+
+1. **This morning** (`garmin-morning`): readiness light with its reasons, last
+   night's sleep against the baseline, HRV 60 days with the baseline band as its two
+   edges, resting HR, sleep timing regularity.
+2. **Runs** (`garmin-runs`): weekly km outdoor/treadmill stacked, acute vs chronic
+   load with the "too little training" guard line, ACWR with both thresholds read
+   from `analysis_config` (never typed into the JSON), easy-run efficiency with its
+   rolling median, and a recent-runs table whose rows open the run detail over that
+   run's own clock.
+3. **Run detail** (`garmin-run-detail`): a run picker, summary, pace and HR over
+   time from `run_samples`, elevation, laps.
+
+`migrations/007_runs_overview.sql` adds the one view the runs table needed (`runs`
+joined to `run_hr_drift`, granted to `grafana_ro`), so no dashboard reads a base
+table except the run-detail panels and resting HR (`wellness_daily`, which no view
+exposes). No panel asks PostgreSQL what day it is: the server runs UTC, so the daily
+points are converted with `at time zone analysis_tz()` and the 60-day windows come
+from the panels.
+
+Alerts reach the phone: Alertmanager (`prom/alertmanager:v0.33.0`, `monitoring`
+network, no host port) groups by `alertname`, repeats every 12 h, sends resolutions,
+and posts to a Home Assistant webhook whose URL lives in a `url_file` on `.244`
+only; `ha/garmin_alerts.yaml` is the automation that calls
+`notify.mobile_app_alex_s_iphone_16`.
 
 Later: put Grafana behind Authentik OIDC (already on the rollout list).
 
@@ -343,6 +371,29 @@ garmin/                  # repo root → deployed to /opt/docker/garmin
   `normalize` still prefers it.
 - 2026-11-24 — **Dependency pins:** `prometheus-client==0.26.0`,
   `psycopg[binary]==3.3.9`, `fitdecode==0.11.0`, `postgres:16`.
+- 2026-11-25 — **Phase 4.1 readiness load guard** (`006`): below
+  `readiness_acwr_min_chronic` = 15 (yesterday's 28-day average daily load; real
+  history p10 16.6, median 49.7) the load input is `unknown` with "load too little
+  recent training to compare". One easy 5 km run after two weeks off had read ACWR
+  2.64 and turned the morning red.
+- 2026-11-26 — **No function call inside a Grafana macro.** Grafana ends a macro
+  argument at the first `)`, so `$__timeFilter((d::timestamp at time zone
+  analysis_tz()))` was a syntax error in every chart. Panels use
+  `(expr) between $__timeFrom() and $__timeTo()`; the live test expands macros with
+  Grafana's own pattern and an offline test forbids `(` in a macro argument.
+- 2026-11-26 — **Dates shown in tables are text** (`to_char`), never a bare `date`:
+  Grafana renders a date as UTC midnight, which in Pacific time is the evening
+  before. Pace in tables is `m:ss` text.
+- 2026-11-26 — **Alertmanager runs with `--cluster.listen-address=`** (single
+  instance). Without it, it crash-looped on `.244`: no private IP for the gossip
+  mesh.
+- 2026-11-26 — **Phone is `notify.mobile_app_alex_s_iphone_16`.** The old
+  `…_iphone` action still exists in HA and accepts calls, but has no push ID, so
+  notifications vanished without an error.
+- 2026-11-26 — **Grafana is pinned** (`grafana/grafana:13.3.2`) and its datasource
+  password comes from `GARMIN_GRAFANA_RO_PASSWORD` in `.244`'s monitoring `.env`;
+  the HA webhook URL is only in `/opt/docker/monitoring/alertmanager/secrets/`
+  (owner 65534, mode 600).
 
 ## Open questions for me
 
