@@ -31,10 +31,14 @@ class FactsTests(ViewsCase):
     def setUp(self) -> None:
         super().setUp()
         self.today = date.today()
-        for offset in range(21, 0, -1):
+        # 36 nights ending TODAY (the chronic load needs a full 28-day window): the briefing is about last night, which is
+        # today's sleep_daily row. Training stops yesterday.
+        for offset in range(35, -1, -1):
             day = self.today - timedelta(days=offset)
             self.add_sleep(day, 27000, bed=(23, 0), wake=(7, 0), deep=3600, rem=5400)
             self.add_hrv(day, 40)
+            if offset == 0:
+                continue
             self.add_activity(
                 900000 + offset,
                 datetime.combine(day, dtime(18, 0), tzinfo=LA),
@@ -49,6 +53,9 @@ class FactsTests(ViewsCase):
             avg_hr_bpm=148.0,
             avg_speed_m_per_s=2.487,   # 1000 / 402 s per km
         )
+        # add_run() leaves avg_pace_s_per_km NULL; normalize fills it from summaryDTO.
+        self.conn.execute("update runs set avg_pace_s_per_km = 402 where activity_id = 910001")
+        self.conn.commit()
         self.refresh()
 
     def test_the_facts_match_the_views(self):
@@ -181,7 +188,7 @@ class ClaimTests(ViewsCase):
         self.assertEqual(metrics.last_llm_ms, 812)
 
     def test_the_collector_lock_excludes_a_second_job(self):
-        self.assertTrue(self.store.try_lock())
+        self.assertTrue(db.try_lock(self.conn))
         try:
             other = connect_as(self.settings, self.name, self.settings.user,
                                self.settings.password)
@@ -190,7 +197,7 @@ class ClaimTests(ViewsCase):
             finally:
                 other.close()
         finally:
-            self.store.unlock()
+            db.unlock(self.conn)
 
 
 class GrantTests(ViewsCase):
