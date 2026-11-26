@@ -86,6 +86,26 @@ class WorkedExampleTests(unittest.TestCase):
         ))
 
 
+class LabelTests(unittest.TestCase):
+    """The title's tail never names an input that is merely not rated."""
+
+    def test_green_with_the_load_guard_is_just_ready(self):
+        # The .227 dry run on 2026-11-26: light green, reasons only the load guard.
+        f = facts(light="green", hrv_band="green", load_state="guarded",
+                  reasons=("load too little recent training to compare",))
+        self.assertEqual(label_for(f), None)
+
+    def test_the_guard_reason_is_never_a_label_on_a_caution_day(self):
+        f = facts(light="yellow", load_state="guarded",
+                  reasons=("load too little recent training to compare",
+                           "HRV below normal range"))
+        self.assertEqual(label_for(f), "HRV low")
+
+    def test_a_real_load_reason_still_labels(self):
+        f = facts(light="yellow", reasons=("load ratio 1.42",))
+        self.assertEqual(label_for(f), "load high")
+
+
 class HrvWordTests(unittest.TestCase):
     """The words follow ``hrv_vs_baseline.band``, which is 005's own definition."""
 

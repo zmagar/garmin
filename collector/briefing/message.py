@@ -48,7 +48,10 @@ REASON_LABELS: tuple[tuple[str, str], ...] = (
     ("HRV ", "HRV low"),
     ("load ", "load high"),
 )
-_NOT_A_VERDICT: tuple[str, ...] = ("no data", "no baseline")
+#: Reasons for an input that is ``unknown``, not bad: never a title label. The load
+#: guard's reason is one of these -- on .227 (2026-11-26) a green day after a layoff
+#: came out as "Ready · load high" before it was listed here.
+_NOT_A_VERDICT: tuple[str, ...] = ("no data", "no baseline", "too little recent training")
 
 #: A day whose sleep has not arrived yet says exactly this, whatever the reasons say.
 NO_SLEEP_LABEL = "no sleep yet"
@@ -75,6 +78,8 @@ def label_for(facts: Facts) -> str | None:
     """The title's tail, or ``None`` when the verdict word says enough."""
     if facts.sleep_missing:
         return NO_SLEEP_LABEL
+    if facts.light == "green":
+        return None             # green means no input is bad; any reason is an "unknown"
     for reason in facts.reasons:
         lowered = reason.lower()
         if any(skip in lowered for skip in _NOT_A_VERDICT):
