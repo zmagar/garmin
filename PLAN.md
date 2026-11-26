@@ -1,6 +1,6 @@
 # Garmin Runs & Sleep — Build Plan for Coding Agents
 
-**Owner:** Alex · **Host:** `.227` (Debian VM, Docker) · **Status:** v6, 2026-11-25 — Phases 0–4 built, verified on `.227` and merged on `main`; Phase 5 built (`docs/PHASE5_PLAN.md`), its `.244` steps not yet verified (`docs/PHASE5_VERIFY.md`)
+**Owner:** Alex · **Host:** `.227` (Debian VM, Docker) · **Status:** v7, 2026-11-26 — Phases 0–5 built and verified live (`.227` + `.244`, alerts reach the iPhone); Phase 6 next
 
 ## Goal
 
@@ -234,7 +234,7 @@ overall light = the worst of the three, plus `reasons text[]` in plain words
 the load ratio (as of the previous day) is under 1.3. Every threshold is a row in
 `analysis_config`.
 
-## Phase 5 — Grafana dashboards — built
+## Phase 5 — Grafana dashboards + alert delivery — built, verified 2026-11-26
 
 > Every panel and its SQL: `docs/PHASE5_PLAN.md` (approved 2026-11-25).
 > Verification, batch by batch: `docs/PHASE5_VERIFY.md`. The alert rules stay in
@@ -371,6 +371,29 @@ garmin/                  # repo root → deployed to /opt/docker/garmin
   `normalize` still prefers it.
 - 2026-11-24 — **Dependency pins:** `prometheus-client==0.26.0`,
   `psycopg[binary]==3.3.9`, `fitdecode==0.11.0`, `postgres:16`.
+- 2026-11-25 — **Phase 4.1 readiness load guard** (`006`): below
+  `readiness_acwr_min_chronic` = 15 (yesterday's 28-day average daily load; real
+  history p10 16.6, median 49.7) the load input is `unknown` with "load too little
+  recent training to compare". One easy 5 km run after two weeks off had read ACWR
+  2.64 and turned the morning red.
+- 2026-11-26 — **No function call inside a Grafana macro.** Grafana ends a macro
+  argument at the first `)`, so `$__timeFilter((d::timestamp at time zone
+  analysis_tz()))` was a syntax error in every chart. Panels use
+  `(expr) between $__timeFrom() and $__timeTo()`; the live test expands macros with
+  Grafana's own pattern and an offline test forbids `(` in a macro argument.
+- 2026-11-26 — **Dates shown in tables are text** (`to_char`), never a bare `date`:
+  Grafana renders a date as UTC midnight, which in Pacific time is the evening
+  before. Pace in tables is `m:ss` text.
+- 2026-11-26 — **Alertmanager runs with `--cluster.listen-address=`** (single
+  instance). Without it, it crash-looped on `.244`: no private IP for the gossip
+  mesh.
+- 2026-11-26 — **Phone is `notify.mobile_app_alex_s_iphone_16`.** The old
+  `…_iphone` action still exists in HA and accepts calls, but has no push ID, so
+  notifications vanished without an error.
+- 2026-11-26 — **Grafana is pinned** (`grafana/grafana:13.3.2`) and its datasource
+  password comes from `GARMIN_GRAFANA_RO_PASSWORD` in `.244`'s monitoring `.env`;
+  the HA webhook URL is only in `/opt/docker/monitoring/alertmanager/secrets/`
+  (owner 65534, mode 600).
 
 ## Open questions for me
 
