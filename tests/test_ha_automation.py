@@ -49,7 +49,7 @@ class AutomationTests(unittest.TestCase):
 
     def test_it_notifies_the_phone(self):
         services = [step["service"] for step in self.action]
-        self.assertEqual(services, ["notify.mobile_app_alex_s_iphone"])
+        self.assertEqual(services, ["notify.mobile_app_alex_s_iphone_16"])
         self.assertIn("title", self.action[0]["data"])
         self.assertIn("message", self.action[0]["data"])
 

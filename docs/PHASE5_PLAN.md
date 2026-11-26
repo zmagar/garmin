@@ -460,7 +460,7 @@ alertmanager:9093             (new container, monitoring network only)
         ▼
 http://192.168.0.244:8123/api/webhook/<id>   (HA automation, local_only)
         ▼
-notify.mobile_app_alex_s_iphone
+notify.mobile_app_alex_s_iphone_16
 ```
 
 ```yaml
@@ -528,7 +528,7 @@ variables:
     {{ trigger.json.alerts | default([], true)
        | map(attribute='labels.alertname') | unique | join(', ') }}
 action:
-  - service: notify.mobile_app_alex_s_iphone
+  - service: notify.mobile_app_alex_s_iphone_16
     data:
       title: "Garmin: {{ names if names else 'alert' }}"
       message: >-
@@ -596,7 +596,7 @@ with one line per alert, each prefixed `resolved: ` when it is resolved — the 
   error, not a silent mis-read);
 * it has exactly one `webhook` trigger, `allowed_methods` contains `POST`,
   `local_only: true`, and `webhook_id` is the placeholder;
-* the action calls `notify.mobile_app_alex_s_iphone`;
+* the action calls `notify.mobile_app_alex_s_iphone_16`;
 * the title starts with `Garmin:` and the message template mentions `resolved`;
 * **every field the templates read is one Alertmanager sends**: the test extracts
   every `trigger.json.<path>` and every `alert.<path>` reference and asserts each is

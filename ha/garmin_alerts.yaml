@@ -31,7 +31,7 @@ variables:
     {{ trigger.json.alerts | default([], true)
        | map(attribute='labels.alertname') | unique | join(', ') }}
 action:
-  - service: notify.mobile_app_alex_s_iphone
+  - service: notify.mobile_app_alex_s_iphone_16
     data:
       title: "Garmin: {{ names if names else 'alert' }}"
       message: >-

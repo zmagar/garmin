@@ -267,7 +267,7 @@ Alerts reach the phone: Alertmanager (`prom/alertmanager:v0.33.0`, `monitoring`
 network, no host port) groups by `alertname`, repeats every 12 h, sends resolutions,
 and posts to a Home Assistant webhook whose URL lives in a `url_file` on `.244`
 only; `ha/garmin_alerts.yaml` is the automation that calls
-`notify.mobile_app_alex_s_iphone`.
+`notify.mobile_app_alex_s_iphone_16`.
 
 Later: put Grafana behind Authentik OIDC (already on the rollout list).
 
