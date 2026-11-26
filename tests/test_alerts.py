@@ -38,6 +38,36 @@ def age_hours(now: datetime, newest: date) -> float:
     return (now.timestamp() - sleep_epoch(newest)) / 3600.0
 
 
+class BriefingRuleTests(unittest.TestCase):
+    """GarminBriefingMissed: the comparison the collector's two epochs allow."""
+
+    def setUp(self) -> None:
+        self.text = RULES.read_text(encoding="utf-8")
+        self.rule = self.text.split("GarminBriefingMissed", 1)[1].split("- alert:", 1)[0]
+
+    def test_it_compares_the_last_send_to_todays_window_start(self):
+        self.assertIn("garmin_last_briefing_timestamp_seconds", self.rule)
+        self.assertIn("garmin_briefing_window_start_timestamp_seconds", self.rule)
+
+    def test_it_also_waits_for_the_deadline(self):
+        self.assertIn("time() > garmin_briefing_deadline_timestamp_seconds", self.rule)
+
+    def test_the_naive_comparison_is_not_used(self):
+        """`last < deadline` fires every morning after a normal 07:00 briefing."""
+        self.assertNotIn(
+            "garmin_last_briefing_timestamp_seconds < garmin_briefing_deadline_timestamp_seconds",
+            self.rule,
+        )
+
+    def test_it_has_no_time_zone_in_it(self):
+        for banned in ("hour(", "month(", "days_in_month", "America/Los_Angeles"):
+            self.assertNotIn(banned, self.rule)
+
+    def test_it_waits_five_minutes_after_the_deadline(self):
+        self.assertIn("for: 5m", self.rule)
+        self.assertIn("severity: warning", self.rule)
+
+
 class RuleFileTests(unittest.TestCase):
     def setUp(self) -> None:
         self.text = RULES.read_text(encoding="utf-8")
@@ -46,7 +76,7 @@ class RuleFileTests(unittest.TestCase):
         self.assertIn("groups:", self.text)
         self.assertIn("- name: garmin", self.text)
 
-    def test_all_five_rules_are_present(self):
+    def test_all_six_rules_are_present(self):
         names = set(re.findall(r"- alert: (\w+)", self.text))
         self.assertEqual(
             names,
@@ -56,6 +86,7 @@ class RuleFileTests(unittest.TestCase):
                 "GarminApiKeyExpiring",
                 "GarminWatchNotSyncing",
                 "GarminScrapeDown",
+                "GarminBriefingMissed",
             },
         )
 

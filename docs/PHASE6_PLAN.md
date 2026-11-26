@@ -1,6 +1,8 @@
 # Phase 6 — The morning briefing, inside the collector
 
-**Status:** proposed, awaiting approval. Nothing below is implemented yet.
+**Status:** approved 2026-11-26 **with changes** and **built** — §14 records the
+seven fixes (the inverted alert rule among them) and where the build differs from
+this text. Verification: `docs/PHASE6_VERIFY.md`.
 
 Scope: **the morning briefing only** — the morning check loop, the facts, the
 template, the optional Ollama reword with its hard guard, the Home Assistant push,
@@ -276,10 +278,10 @@ Formatting rules, all pinned by tests:
 | hours | `total_s / 3600`, one decimal, trailing `.0` dropped → `7 h` | `27000 → 7.5 h` |
 | percent of usual | `total_ratio × 100`, rounded to integer + `%` | `1.06 → 106%` |
 | deep+REM | `deep_rem_ratio × 100`, rounded to integer + `%` | `0.91 → 91%` |
-| pace | `m:ss` from `avg_pace_s_per_km` (floor minutes, seconds zero-padded) | `402 → 6:42` |
+| pace | `m:ss` from `avg_pace_s_per_km`, **rounded to whole seconds first** (359.6 → 360 → `6:00`, never `5:60`) | `402 → 6:42` |
 | distance | one decimal + ` km` | `5.5 km` |
-| HRV range | integers either side of an **en dash** | `31–40` |
-| bedtime | `N min later` / `N min earlier`, only when `|Δ| ≥ 45` | `70 min late` |
+| HRV range | `mean ± readiness_hrv_yellow_sd × SD`, computed in SQL, integers either side of an **en dash** | `31–40` |
+| bedtime | `N min later` / `N min earlier`, only when `|Δ| ≥ 45` min; absent otherwise, so the line stays short | `70 min later` |
 | missing | a fixed sentence, never a `None` | `No sleep recorded yet.` |
 
 `None` never reaches a string: `gather()` maps every absent input to its sentence at
@@ -299,8 +301,8 @@ property over the whole matrix (§10).
 | Line | Present | Missing / not rated |
 |---|---|---|
 | 1 | `Sleep 7.5 h (106% of usual), deep+REM 91%.` · with a notable bedtime: `…, deep+REM 91%, bedtime 70 min late.` · no stages: `Sleep 7.5 h (106% of usual).` · no baseline: `Sleep 7.5 h, no baseline yet.` | `No sleep recorded yet.` |
-| 2 | red: `HRV 27 ms, below your 31–40 range.` · yellow: `HRV 29 ms, lower end of your 31–40 range.` · green: `HRV 35 ms, inside your 31–40 range.` · no baseline: `HRV 35 ms, no baseline yet.` | `No HRV recorded yet.` |
-| 3 | `Load 1.42 — above your 1.3 line.` / `Load 0.86 — comfortably under 1.3.` (the 1.3 is `readiness_acwr_yellow`, formatted `1.3` not `1.30`) | guard: `Load not rated: too little recent training.` · missing: `Load not rated: no data yet.` |
+| 2 | green: `HRV 35 ms, inside your 31–40 range.` · yellow: `HRV 27 ms, below your 31–40 range.` · red: `HRV 24 ms, well below your 31–40 range.` · no baseline: `HRV 35 ms, no baseline yet.` | `No HRV recorded yet.` |
+| 3 | `Load 0.86 — comfortably under 1.3.` · `Load 1.42 — above your 1.3 line.` · `Load 1.62 — above your 1.5 red line.` (both numbers are `analysis_cfg` values, formatted `1.3` not `1.30`) | guard: `Load not rated: too little recent training.` · missing: `Load not rated: no data yet.` |
 | 4 | `Yesterday: 5.5 km easy, 6:42/km, avg HR 148.` · treadmill: `… 5.0 km treadmill …` · drift ≥ 10%: `…, HR drift 12.1%.` | `No run yesterday.` |
 
 Limits: title ≤ **40** characters; body ≤ **4** lines, each ≤ **70** characters; nothing
@@ -513,7 +515,11 @@ Checked in this order, first failure wins:
    distinguishable;
 3. `length` — more than 4 body lines (the verdict line does not count), or a body line
    over 70 characters;
-4. `number` — any canonical number in the reply that is not in the allowed set.
+4. `number` — an **added** number first (`extra:<n>`: the reply has a canonical
+   number the template never printed, which also catches a substitution, since
+   `91 → 90` reports `extra:90`), then a **dropped** one (`missing:<n>`: the
+   template's multiset of numbers must be contained in the reply's, so a model that
+   silently loses `6:42` is rejected).
 
 On `ok=False` the **template** is sent, `source` is `template`, the reason is counted in
 `garmin_briefing_llm_fallbacks_total{reason}` and recorded in `briefing_log.error` as
@@ -529,27 +535,31 @@ that says "caution", is thrown away.
 ### 5.5 Five that pass
 
 Template from §3.4 (light word `Caution`), so every reply starts with a `Caution`
-line. In the table below `⏎` is a newline and the first segment is the verdict line.
+line. `⏎` is a newline; the first segment is the verdict line, and **every** template
+number must survive — that is the rule from fix 3.
 
 | # | Model reply | Why it passes |
 |---|---|---|
 | 1 | `Caution ⏎` + the template body, unchanged | verdict matches, every number equal |
-| 2 | `Caution ⏎ Sleep 7.50 h (106 % of usual), deep+REM 91%. ⏎ HRV 27 ms, below your 31–40 range. ⏎ Load not rated: too little recent training. ⏎ Yesterday: 5.5 km easy, 6:42/km, avg HR 148.` | `7.50 → 7.5`, `106 % → 106` |
-| 3 | `caution ⏎ Caution — your HRV is on the low side: 27 ms vs 31–40. ⏎ Sleep 7.5 h (106% of usual), deep+REM 91%.` | case-insensitive verdict, all four numbers allowed, 2 body lines, reordered |
-| 4 | `Caution ⏎ Sleep 7.5 h, 106% of usual, 91% deep+REM. ⏎ HRV 27 ms, under 31-40. ⏎ Load: too little recent training. ⏎ Yesterday 5.5 km easy at 6:42/km, avg HR 148.` | ASCII hyphen in the range, every number kept, exactly 4 body lines |
-| 5 | `Caution ⏎ Sleep 7.5 h (106% of usual). ⏎ HRV 27 ms — below 31–40. ⏎ Load not rated: too little training. ⏎ Yesterday: 5.5 km, 6:42/km, 148 bpm.` | rewording that keeps every number and drops nothing essential; 4 body lines |
+| 2 | `Caution ⏎ Sleep 7.50 h (106 % of usual), deep+REM 91%. ⏎ HRV 27 ms, below your 31–40 range. ⏎ Load 1.42 — above your 1.3 line. ⏎ Yesterday: 5.5 km easy, 6:42/km, avg HR 148.` | `7.50 → 7.5`, `106 % → 106` |
+| 3 | `caution ⏎ HRV 27 ms, below your 31–40 range. ⏎ Sleep 7.5 h (106% of usual), deep+REM 91%. ⏎ Yesterday: 5.5 km easy, 6:42/km, avg HR 148. ⏎ Load 1.42 — above your 1.3 line.` | lower-case verdict, lines reordered, nothing lost |
+| 4 | `Caution ⏎ Sleep 7.5 h, 106% of usual, 91% deep+REM. ⏎ HRV 27 ms, under 31-40. ⏎ Load 1.42, above your 1.3 line. ⏎ Yesterday 5.5 km easy at 6:42/km, avg HR 148.` | ASCII hyphen in the range, other wording, four body lines |
+| 5 | `Caution ⏎ Sleep 7.5 h (106% of usual). ⏎ HRV 27 ms — below 31–40. ⏎ Load not rated: too little training, deep+REM 91%. ⏎ Yesterday: 5.5 km, 6:42/km, 148 bpm.` | rewritten and reflowed, but every number is still there |
 
 ### 5.6 Five that fail
 
 | # | Model reply | Reason | Detail |
 |---|---|---|---|
-| 1 | `Caution ⏎ Sleep 7.5 h (106% of usual), deep+REM 90%.` | `number` | `90` |
-| 2 | `Caution ⏎ HRV 0.027 s, below your 31–40 range.` | `number` | `0.027` |
-| 3 | `Ready ⏎ Sleep 7.5 h (106% of usual), deep+REM 91%.` | `light` | says ready on a caution day |
-| 4 | `Caution ⏎ Sleep 7.5 h (106% of usual), deep+REM 91%. Aim for 8 h tonight.` | `number` | `8` (and it is advice, rule 3) |
-| 5 | no verdict line at all / a 6-line body / `""` / a request that timed out / HTTP 500 | `light` / `length` / `empty` / `timeout` / `http` | `500` |
+| 1 | `Caution ⏎ Sleep 7.5 h (106% of usual), deep+REM 90%. ⏎ …` | `number` | `extra:90` — a changed number |
+| 2 | `Caution ⏎ … HRV 0.027 s, below your 31–40 range. ⏎ …` | `number` | `extra:0.027` — converted, not restated |
+| 3 | `Ready ⏎` + the template body | `light` | the verdict word is wrong |
+| 4 | `Caution ⏎ … Yesterday: 5.5 km easy, 6:42/km, avg HR 148. Aim for 8 h tonight.` | `number` | `extra:8` — invented, and it is advice |
+| 5 | the template body plus a fifth line | `length` | more than four body lines |
 
-Every one of these is a test case, verbatim, in `tests/test_briefing_guard.py`.
+Three more that the same code path covers: an empty reply (`empty`), a reply with no
+verdict line at all (`light`), and a reply that drops `6:42` (`number` /
+`missing:6:42`). Every one of these is a case in `tests/test_briefing_guard.py`,
+verbatim.
 
 ### 5.7 Generated cases
 
@@ -632,7 +642,10 @@ insert into briefing_log (date, status, attempts)
 values (%(date)s, 'sending', 1)
 on conflict (date) do update
    set status = 'sending', attempts = briefing_log.attempts + 1, updated_at = now()
- where briefing_log.status <> 'sent'
+ where %(force)s                                    -- `--force` may re-take a sent row
+    or briefing_log.status <> 'sent'
+   and (briefing_log.status <> 'sending'            -- a killed push goes stale
+        or briefing_log.updated_at < now() - interval '10 minutes')
 returning attempts
 ```
 
@@ -720,6 +733,7 @@ would send: source=llm, ha=notify/mobile_app_alex_s_iphone_16, url=http://192.16
 | `garmin_briefings_sent_total` | counter | `source=template\|llm` | `count(*) group by source` |
 | `garmin_briefing_llm_fallbacks_total` | counter | `reason=timeout\|http\|empty\|length\|number\|light\|refused` | `error like 'llm:%'` |
 | `garmin_briefing_llm_duration_seconds` | gauge | – | newest `llm_ms` |
+| `garmin_briefing_window_start_timestamp_seconds` | gauge | – | computed: today's 06:00 local, epoch. The rule compares the last send against **this**, not against the deadline (§8.3) |
 | `garmin_briefing_deadline_timestamp_seconds` | gauge | – | computed (today's 10:45 local, epoch); set at startup and refreshed on every cycle and every check, so a scheduler that starts at any hour knows today's deadline |
 | `garmin_briefing_checks_total` | counter | `result=waiting\|sent\|already_sent\|gave_up\|skipped_busy\|skipped_overrun` | not persisted |
 
@@ -738,11 +752,15 @@ restored total would be a claim about a process that no longer exists.
       # zone: 10:45 is 18:45 UTC in PST and 17:45 UTC in PDT, and the collector
       # publishes whichever epoch today's deadline actually is. A rule written as
       # `hour() == 18` would be wrong for half the year; this one cannot be.
+      #
+      # `last < deadline` would be wrong in the other direction: a normal 07:00
+      # briefing is also before 10:45, so it would fire every single morning. The
+      # question is "was the last briefing before *today's window opened*?".
       - alert: GarminBriefingMissed
         expr: |
           (time() > garmin_briefing_deadline_timestamp_seconds)
             and on()
-          (garmin_last_briefing_timestamp_seconds < garmin_briefing_deadline_timestamp_seconds)
+          (garmin_last_briefing_timestamp_seconds < garmin_briefing_window_start_timestamp_seconds)
         for: 5m
         labels:
           severity: warning
@@ -753,17 +771,19 @@ restored total would be a claim about a process that no longer exists.
 
 ### 8.4 The promtool cases
 
-Both seasons, pinned with real epochs (the synthetic clock starts at 1970-01-01Z, so
-`eval_time` is just seconds since then):
+promtool's clock starts at 1970-01-01Z, so the *offsets* between the four instants
+are what the cases pin — and they are the real offsets (06:00, +1 h, +4 h 45 m,
++5 h 30 m). The absolute epochs for both seasons are pinned in
+`tests/test_briefing_schedule.py` instead (18:45Z in January, 17:45Z in July), because
+promtool cannot cheaply evaluate at a 2027 timestamp.
 
 | Case | `eval_time` | `garmin_briefing_deadline_timestamp_seconds` | last sent | Expected |
 |---|---|---|---|---|
-| Winter, missed | `1800041400s` (2027-01-15T19:30Z = 11:30 PST) | `1800038700` (10:45 PST = 18:45Z) | `1799952300` (the previous morning's briefing) | fires |
-| Winter, sent | same clock | `1800038700` | `1800039300` (10:55 PST — after the deadline; a late briefing still counts) | quiet |
-| Summer, missed | `1815676200s` (2027-07-15T18:30Z = 11:30 PDT) | `1815673500` (10:45 PDT = 17:45Z) | `1815587100` (the previous morning's briefing) | fires |
-| Summer, sent | same clock | `1815673500` | `1815674100` (10:55 PDT) | quiet |
-| Before the deadline | `1800038400s` (10:40 PST) | `1800038700` | `1799952300` | quiet |
-| No deadline series (the collector is down) | any | absent | `1799952300` | quiet — `GarminCollectorStale` covers that case |
+| Winter: sent at 07:00, evaluated 11:30 | 11:30 PST | 10:45 PST | 07:00 PST (after the window opened) | **quiet** — the case the naive rule got wrong |
+| Summer: sent at 07:00, evaluated 11:30 | 11:30 PDT | 10:45 PDT | 07:00 PDT | **quiet** |
+| Sent yesterday, evaluated 11:30 | 11:30 PST | 10:45 PST | yesterday 07:00 (before today's 06:00) | fires |
+| Before the deadline (10:40) | 10:40 PST | 10:45 PST | yesterday 07:00 | quiet |
+| No window-start series (the collector is down) | any | absent | any | quiet — `GarminCollectorStale` covers that case |
 
 The two seasons differ by exactly 3600 s in UTC for the same wall-clock deadline, which
 is the point: the rule text is identical, only the published epoch moves.
@@ -892,24 +912,76 @@ its expected output.
 | `keep_alive: "5m"` really unloads the model while another user wants the P40 | depends on Ollama's eviction with `MAX_LOADED_MODELS=1` | watch `ollama ps` on `.227` after a briefing |
 | the briefing text fits an iPhone lock screen | 4 lines × ≤70 characters is a guess from the platform, not a measurement | batch 5: look at the phone |
 
-## 14. Questions for you
+## 14. Answers (approved 2026-11-26) — and where the build differs
 
-1. **D1 — two metrics beyond your list.** `garmin_briefing_deadline_timestamp_seconds`
-   (the only DST-proof way to write the rule) and
-   `garmin_briefing_checks_total{result}` (the only way to see "waiting" versus "not
-   running"). Keep both, keep only the deadline, or neither (and the rule gets uglier)?
-2. **D2 — `briefing_log.attempts`.** Not in your column list; it is what makes the
-   retry-then-give-up story visible in the table and in `--force` tests.
-3. **D3 — restoring the labelled counters from `briefing_log`** instead of adding a
-   counters table: fewer moving parts, one documented deviation under `--force`
-   (resends overwrite the row, so a restart counts rows not sends).
-4. **D4 — `--date` in the past requires `--force` to send**, so a manual run cannot
-   push yesterday's numbers to the phone as if they were today's.
-5. **D5 — the limits**: title ≤ 40, body ≤ 4 lines, each ≤ 70 characters, and the
-   optional tails (bedtime, drift) are dropped before any number is touched.
-6. **D6 — `keep_alive: 5m`** (§4.4).
-7. **D7 — `data: {url, group}`**: send as specified even though `group` is probably
-   Android-only, or use `thread-id` for iOS from the start?
+D1 **keep both**, and **add** `garmin_briefing_window_start_timestamp_seconds`
+(today's 06:00 local). D2–D6 approved as proposed. D7: send `data.url`,
+`data.group` **and** `data.push["thread-id"]` — iOS groups by `thread-id`, Android by
+`group`, and each ignores the other's key.
+
+Seven fixes, all applied:
+
+1. **The rule was inverted.** `last < deadline` is true for a normal 07:00 send, so it
+   would have fired every day after 10:45. It now compares the last send against
+   today's **window start**:
+   `time() > deadline and on() last < window_start`.
+   The promtool cases now include "sent at 07:00, evaluated 11:30 ⇒ quiet" in **both**
+   seasons, "sent yesterday ⇒ fires", and "evaluated 10:40 ⇒ quiet"; the old
+   10:55-only quiet cases are gone, because they proved nothing.
+2. **The HRV words follow 005's own band definition.** `band` is yellow when the night
+   is below `mean − readiness_hrv_yellow_sd × SD` (which *is* below the printed range)
+   and red below `mean − readiness_hrv_red_sd × SD`; the printed range is
+   `mean ± readiness_hrv_yellow_sd × SD`, computed in SQL, never a typed 1. So:
+   green "inside your 31–40 range", yellow "below your 31–40 range", red "well below
+   your 31–40 range". §3.4's example (27 ms against 35.5 ± 4.5, red line 26.5) is
+   yellow, and `tests/test_briefing_live.py` checks that the word and
+   `hrv_vs_baseline.band` agree row by row.
+3. **The guard also requires the template's numbers to survive**: the template's
+   multiset must be contained in the reply's, so a dropped number is
+   `number` / `missing:<n>`; an added one is `number` / `extra:<n>` (checked first, so
+   a substitution reports the number it invented). Pass example #3 of the old §5.5 —
+   the one that left out the load and run lines — is now a **fail** example and was
+   replaced.
+4. **The verdict check.** The first line must be the verdict word (or a synonym: for
+   red, `Rest` is accepted there). The anywhere-scan is whole-word and uses
+   **ready/caution/red/yellow/green/unknown only** — never "rest", because "the rest
+   of the night" is not a verdict. A word the template itself already uses is exempt,
+   which is why "above your 1.5 **red** line" does not reject its own text.
+5. **Pace rounds first**: 359.6 s becomes 360 s → `6:00`, never `5:60`. Tested, and
+   `tests/test_briefing_facts.py` keeps it honest.
+6. **The load line names the red line** when the ratio is above it:
+   `Load 1.62 — above your 1.5 red line.`, with both thresholds from `analysis_cfg`.
+7. **The unknown/no-sleep title is explicit**: the label table has its own entry —
+   a day with no sleep row is `Unknown · no sleep yet`, whatever the reasons say — and
+   the bedtime phrase is consistently `N min later` / `N min earlier` (only above 45
+   minutes, or the line gets too long).
+
+Where the build differs from the §1–§13 text above, all of it cosmetic or
+test-driven:
+
+* `facts.gather()` returns a frozen `Facts` dataclass rather than a bare dict; it has
+  `as_dict()` for `--dry-run`, so the documented output is unchanged.
+* `collector/briefing/guard.py` is its own module (the plan folded it into the model),
+  because it is pure and deserves its own tests.
+* the CLI prints the facts from `Facts.as_dict()`, so the line reads
+  `sleep_hours=7.5 h, hrv_ms=27 ms, …` rather than `sleep=7.5h`.
+* `run_of_yesterday` is the longest run of the day (`moving_duration_s desc`), as
+  documented; a `left join` on the views means a day with no run is a sentence, not a
+  gap.
+* the counting of a check a long cycle swallowed lives in `serve()` as
+  `count_morning_ticks`, so `garmin_briefing_checks_total{result="skipped_overrun"}`
+  is exact rather than inferred.
+* `--force` reaches the claim (a flag that only relaxed `decide()` would have been a
+  no-op, because the row it wants to re-send is the one the guard protects), a row
+  stuck in `sending` is re-claimable after ten minutes, and `gave_up` no longer erases
+  the text of the last attempt.
+* `window_epochs` clamps today's window start back to a briefing that arrived before
+  06:00 (only `--force` can do that), so an early test send cannot make
+  `GarminBriefingMissed` fire at 10:45. Every check reads today's `sent_at` back from
+  the row before publishing, so a `briefing --force` in another container is followed
+  too, not just this process's own sends. The gauges are published only when the
+  morning track exists: without `HA_TOKEN` there is no briefing to miss, and the
+  gauges stay at 0, which keeps the rule quiet.
 
 ## 15. What I will not be able to verify
 

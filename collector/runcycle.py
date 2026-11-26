@@ -497,6 +497,55 @@ def _normalize_stage(
     )
 
 
+def refresh_sleep_stage(
+    *,
+    store: Any,
+    settings: Any,
+    day: date,
+    metrics: Any | None = None,
+    client_factory: Callable[[], Any] | None = None,
+    normalize_fn: Callable[..., Any] | None = None,
+    should_stop: Callable[[], bool] | None = None,
+) -> StageOutcome:
+    """The morning check's data step: refresh this month's sleep, then normalize.
+
+    One Garmin request for ``sleep_summaries``, one file rewritten, and the existing
+    incremental normalize (the watermark selects exactly the file that was just
+    written). ``store`` must already hold the collector lock -- callers run inside
+    it, so a hand-run ``backfill`` and this cannot interleave.
+    """
+    from .sync import refresh_sleep_summaries
+
+    factory = client_factory or _default_client_factory(settings)
+    requests = 0
+    try:
+        with factory() as client:
+            try:
+                stats = refresh_sleep_summaries(
+                    client=client, raw_dir=settings.raw_dir, day=day
+                )
+            finally:
+                requests = int(getattr(client, "requests_made", 0) or 0)
+    except _FATAL_ERRORS as exc:
+        log.error("morning: sleep refresh failed: %s", _one_line(exc))
+        if metrics is not None:
+            metrics.count_api_requests(requests)
+        return StageOutcome(ran=True, fatal=True, error=_one_line(exc), requests=requests)
+
+    outcome = _normalize_stage(
+        store=store, settings=settings, normalize_fn=normalize_fn, should_stop=should_stop
+    )
+    outcome.requests += requests
+    outcome.written += int(getattr(stats, "written", 0) or 0)
+    outcome.failed_files += int(getattr(stats, "failed", 0) or 0)
+    if metrics is not None:
+        metrics.count_api_requests(outcome.requests)
+        metrics.count_files_failed(outcome.failed_files)
+    if not outcome.fatal:
+        store.refresh_views(outcome.changed_tables)
+    return outcome
+
+
 def _refresh_views(*, store: Any, result: CycleResult) -> None:
     """Refresh the materialized views this normalize made stale.
 

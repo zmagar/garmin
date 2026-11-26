@@ -1,0 +1,176 @@
+"""The template: deterministic text, and the only text that is trusted.
+
+Four short lines and a title that fits a lock screen. Every line has one job and
+one source column (see ``docs/PHASE6_PLAN.md`` §3), every missing input says so in
+words, and an unknown light never sounds alarming.
+
+Nothing here is allowed to print ``None``: ``facts`` has already turned every
+absence into a sentence, and the tests assert it over the whole matrix.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from .facts import Facts, fmt_pace, fmt_threshold, fmt_two_places
+
+__all__ = [
+    "LIGHT_WORDS",
+    "LINE_LIMIT",
+    "MAX_LINES",
+    "Message",
+    "NO_SLEEP_LABEL",
+    "REASON_LABELS",
+    "TITLE_LIMIT",
+    "label_for",
+    "render",
+]
+
+#: The verdict word for each light. It is also the first word of the title, and the
+#: word the model has to repeat on its own first line.
+LIGHT_WORDS: dict[str, str] = {
+    "green": "Ready",
+    "yellow": "Caution",
+    "red": "Rest",
+    "unknown": "Unknown",
+}
+
+#: A lock screen shows about this much before it truncates.
+TITLE_LIMIT = 40
+MAX_LINES = 4
+LINE_LIMIT = 70
+
+#: The title's tail, from ``readiness_daily.reasons`` (which the readiness view
+#: already phrases for humans). First match wins; reasons that only say a value is
+#: *absent* are skipped, because "HRV low" for a missing HRV would be a lie.
+REASON_LABELS: tuple[tuple[str, str], ...] = (
+    ("sleep ", "sleep short"),
+    ("HRV ", "HRV low"),
+    ("load ", "load high"),
+)
+_NOT_A_VERDICT: tuple[str, ...] = ("no data", "no baseline")
+
+#: A day whose sleep has not arrived yet says exactly this, whatever the reasons say.
+NO_SLEEP_LABEL = "no sleep yet"
+
+
+@dataclass(frozen=True)
+class Message:
+    """Title plus the body lines that will be sent."""
+
+    title: str
+    lines: tuple[str, ...]
+
+    @property
+    def body(self) -> str:
+        return "\n".join(self.lines)
+
+    @property
+    def word(self) -> str:
+        """The verdict word the title starts with."""
+        return self.title.split(" · ", 1)[0]
+
+
+def label_for(facts: Facts) -> str | None:
+    """The title's tail, or ``None`` when the verdict word says enough."""
+    if facts.sleep_missing:
+        return NO_SLEEP_LABEL
+    for reason in facts.reasons:
+        lowered = reason.lower()
+        if any(skip in lowered for skip in _NOT_A_VERDICT):
+            continue
+        for prefix, label in REASON_LABELS:
+            if reason.startswith(prefix):
+                return label
+    return None
+
+
+def _fit(candidates: list[str]) -> str:
+    """The first candidate that fits a line; the last one is always accepted."""
+    for candidate in candidates[:-1]:
+        if len(candidate) <= LINE_LIMIT:
+            return candidate
+    return candidates[-1]
+
+
+def _sleep_line(facts: Facts) -> str:
+    if facts.sleep_missing or not facts.sleep_hours:
+        return "No sleep recorded yet."
+    if not facts.sleep_pct:
+        return _fit([f"Sleep {facts.sleep_hours}, no baseline yet."])
+    base = f"Sleep {facts.sleep_hours} ({facts.sleep_pct})"
+    if facts.deep_rem:
+        base = f"{base}, {facts.deep_rem}"
+    candidates = [f"{base}."]
+    if facts.deep_rem and facts.bedtime:
+        candidates.insert(0, f"{base}, {facts.bedtime}.")
+    elif not facts.deep_rem and facts.bedtime:
+        candidates.insert(0, f"{base}, {facts.bedtime}.")
+    return _fit(candidates)
+
+
+def _hrv_line(facts: Facts) -> str:
+    if facts.hrv_missing or not facts.hrv_ms:
+        return "No HRV recorded yet."
+    if not facts.hrv_range or not facts.hrv_band:
+        return f"HRV {facts.hrv_ms}, no baseline yet."
+    # The band is the view's own verdict; the range is its yellow edge
+    # (mean ± readiness_hrv_yellow_sd × SD), so the words cannot disagree with it.
+    if facts.hrv_band == "green":
+        tail = f"inside your {facts.hrv_range} range"
+    elif facts.hrv_band == "yellow":
+        tail = f"below your {facts.hrv_range} range"
+    else:
+        tail = f"well below your {facts.hrv_range} range"
+    return f"HRV {facts.hrv_ms}, {tail}."
+
+
+def _load_line(facts: Facts) -> str:
+    if facts.load_state == "missing":
+        return "Load not rated: no data yet."
+    if facts.load_state == "guarded":
+        return "Load not rated: too little recent training."
+    acwr = fmt_two_places(facts.acwr)
+    try:
+        red = float(facts.acwr_red)
+        yellow = float(facts.acwr_yellow)
+    except ValueError:  # pragma: no cover - only if analysis_config is unreadable
+        return f"Load {acwr}."
+    if facts.acwr is not None and facts.acwr > red:
+        return f"Load {acwr} — above your {fmt_threshold(facts.acwr_red)} red line."
+    if facts.acwr is not None and facts.acwr > yellow:
+        return f"Load {acwr} — above your {fmt_threshold(facts.acwr_yellow)} line."
+    return f"Load {acwr} — comfortably under {facts.acwr_yellow}."
+
+
+def _run_line(facts: Facts) -> str:
+    run = facts.run
+    if run is None:
+        return "No run yesterday."
+    km = f"{run.distance_km:.1f} km"
+    kind = "treadmill" if run.indoor else ("easy" if run.easy else "run")
+    pace = fmt_pace(run.pace_s_per_km)
+    base = f"Yesterday: {km} {kind}, {pace}/km" if pace else f"Yesterday: {km} {kind}"
+    candidates: list[str] = []
+    if run.drift_pct is not None and run.drift_pct >= 10:
+        candidates.append(f"{base}, HR drift {run.drift_pct:.1f}%.")
+    if run.avg_hr_bpm is not None:
+        candidates.append(f"{base}, avg HR {int(round(run.avg_hr_bpm))}.")
+    candidates.append(f"{base}.")
+    return _fit(candidates)
+
+
+def render(facts: Facts) -> Message:
+    """The template: title from the light and its worst reason, four body lines."""
+    word = LIGHT_WORDS.get(facts.light, LIGHT_WORDS["unknown"])
+    label = label_for(facts)
+    title = f"{word} · {label}" if label else word
+    if len(title) > TITLE_LIMIT:
+        title = title[: TITLE_LIMIT - 1].rstrip(" ·") + "…"
+    lines = (
+        _sleep_line(facts),
+        _hrv_line(facts),
+        _load_line(facts),
+        _run_line(facts),
+    )
+    return Message(title=title, lines=lines)

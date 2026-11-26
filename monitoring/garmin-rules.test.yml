@@ -130,3 +130,84 @@ tests:
       - eval_time: 52h
         alertname: GarminApiKeyExpiring
         exp_alerts: []
+
+  # ---------------------------------------------------------- briefing ------
+  # The clock is synthetic (promtool starts at 1970-01-01Z), so the *offsets*
+  # between the four instants are what is under test. They are the real ones:
+  # window opens 06:00, deadline 10:45 (17100 s later), a normal send at 07:00
+  # (3600 s after the window opens), the check at 11:30 (19800 s).
+  - interval: 1m
+    input_series:
+      - series: 'garmin_briefing_window_start_timestamp_seconds'
+        values: '0x2000'
+      - series: 'garmin_briefing_deadline_timestamp_seconds'
+        values: '17100x2000'
+      - series: 'garmin_last_briefing_timestamp_seconds'
+        values: '3600x2000'
+    alert_rule_test:
+      # Winter: sent at 07:00, evaluated at 11:30 -> quiet. This is the case the
+      # naive `last < deadline` rule got wrong, every morning.
+      - eval_time: 19800s
+        alertname: GarminBriefingMissed
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      # Summer: the same morning an hour later in UTC -- exactly what PDT does to
+      # every absolute epoch. The offsets are unchanged, so the rule is unchanged.
+      - series: 'garmin_briefing_window_start_timestamp_seconds'
+        values: '3600x2000'
+      - series: 'garmin_briefing_deadline_timestamp_seconds'
+        values: '20700x2000'
+      - series: 'garmin_last_briefing_timestamp_seconds'
+        values: '7200x2000'
+    alert_rule_test:
+      - eval_time: 23400s
+        alertname: GarminBriefingMissed
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      # Today's window opened at 24h; the last briefing was yesterday at 07:00
+      # (3600), which is before it. Evaluated at 11:30 (106200): fires.
+      - series: 'garmin_briefing_window_start_timestamp_seconds'
+        values: '86400x2000'
+      - series: 'garmin_briefing_deadline_timestamp_seconds'
+        values: '103500x2000'
+      - series: 'garmin_last_briefing_timestamp_seconds'
+        values: '3600x2000'
+    alert_rule_test:
+      - eval_time: 106200s
+        alertname: GarminBriefingMissed
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "No Garmin briefing for today"
+              description: "Check 'docker compose logs scheduler | grep briefing' on .227: a failed HA push, a sleep record that never arrived, or a stopped scheduler."
+
+  - interval: 1m
+    input_series:
+      # The same missed morning, evaluated at 10:40 -- five minutes before the
+      # deadline. Not yet: quiet.
+      - series: 'garmin_briefing_window_start_timestamp_seconds'
+        values: '86400x2000'
+      - series: 'garmin_briefing_deadline_timestamp_seconds'
+        values: '103500x2000'
+      - series: 'garmin_last_briefing_timestamp_seconds'
+        values: '3600x2000'
+    alert_rule_test:
+      - eval_time: 103200s
+        alertname: GarminBriefingMissed
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      # The collector is down, so the deadline series does not exist at all.
+      # GarminScrapeDown covers that; this rule must stay silent.
+      - series: 'garmin_last_briefing_timestamp_seconds'
+        values: '3600x2000'
+    alert_rule_test:
+      - eval_time: 106200s
+        alertname: GarminBriefingMissed
+        exp_alerts: []
