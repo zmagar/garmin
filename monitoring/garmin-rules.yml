@@ -99,3 +99,31 @@ groups:
         annotations:
           summary: "Garmin metrics endpoint unreachable for 15 min"
           description: "Run 'docker compose ps' on .227; the scheduler service should be running and publishing 192.168.0.227:9466."
+
+      # The briefing is a morning promise: if it has not happened by 10:45 local,
+      # say so. Both numbers come from the collector, so this rule contains no
+      # time zone at all.
+      #
+      # A naive version -- `last < deadline` -- is wrong: a normal 07:00 briefing
+      # is also before 10:45, so it would fire every single morning. The right
+      # question is "was the last briefing before *today's* window opened?", and
+      # the collector publishes that instant as
+      # garmin_briefing_window_start_timestamp_seconds (today's 06:00 local).
+      #
+      # PromQL has no time zones, and `hour() == 18` would be wrong for half the
+      # year: 10:45 is 18:45 UTC in PST and 17:45 UTC in PDT. The collector
+      # computes those epochs from analysis_config_text.time_zone, so DST is solved
+      # once, in Python, and this expression compares two epoch seconds.
+      # monitoring/garmin-rules.test.yml pins both seasons; tests/test_briefing_
+      # schedule.py pins the epochs themselves.
+      - alert: GarminBriefingMissed
+        expr: |
+          (time() > garmin_briefing_deadline_timestamp_seconds)
+            and on()
+          (garmin_last_briefing_timestamp_seconds < garmin_briefing_window_start_timestamp_seconds)
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "No Garmin briefing for today"
+          description: "Check 'docker compose logs scheduler | grep briefing' on .227: a failed HA push, a sleep record that never arrived, or a stopped scheduler."

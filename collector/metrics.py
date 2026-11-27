@@ -19,6 +19,9 @@ from datetime import date, datetime, timezone
 from typing import Any
 
 __all__ = [
+    "BRIEFING_CHECK_RESULTS",
+    "BRIEFING_FALLBACK_REASONS",
+    "BRIEFING_SOURCES",
     "DEFAULT_METRICS_PORT",
     "LATEST_DATA_KINDS",
     "Metrics",
@@ -37,6 +40,31 @@ DEFAULT_METRICS_PORT = 9466
 STAGE_SYNC = "sync"
 STAGE_NORMALIZE = "normalize"
 STAGE_STATE = "state"
+
+#: Label values of ``garmin_briefings_sent_total``.
+BRIEFING_SOURCES = ("template", "llm")
+#: Label values of ``garmin_briefing_llm_fallbacks_total``.
+BRIEFING_FALLBACK_REASONS = (
+    "timeout",
+    "http",
+    "conn",
+    "parse",
+    "empty",
+    "length",
+    "light",
+    "number",
+    "refused",
+)
+#: Label values of ``garmin_briefing_checks_total``: the 15-minute tick's outcome.
+BRIEFING_CHECK_RESULTS = (
+    "waiting",
+    "sent",
+    "already_sent",
+    "gave_up",
+    "failed",
+    "skipped_busy",
+    "skipped_overrun",
+)
 
 #: Label values of ``garmin_run_failures_total``; ``state`` means the database
 #: itself could not be read, so no data stage even started.
@@ -160,6 +188,50 @@ class Metrics:
             )
             self._api_key_expiry.set(utc_midnight_epoch(api_key_expires))
 
+        self._last_briefing = gauge(
+            "garmin_last_briefing_timestamp_seconds",
+            "When the last briefing was sent (epoch seconds). Restored from "
+            "briefing_log, because a label-less Gauge reads 0 until it is set and 0 "
+            "would fire GarminBriefingMissed after every restart.",
+            registry=self._registry,
+        )
+        self._briefing_window_start = gauge(
+            "garmin_briefing_window_start_timestamp_seconds",
+            "Today's 06:00 local, as epoch seconds. The briefing-missed rule compares "
+            "the last send against this, so PromQL never has to know a time zone.",
+            registry=self._registry,
+        )
+        self._briefing_deadline = gauge(
+            "garmin_briefing_deadline_timestamp_seconds",
+            "Today's 10:45 local, as epoch seconds: the deadline the missed-briefing "
+            "rule counts from. 18:45 UTC in PST, 17:45 UTC in PDT.",
+            registry=self._registry,
+        )
+        self._briefings_sent = counter(
+            "garmin_briefings_sent",
+            "Briefings sent, by the text that was sent.",
+            ["source"],
+            registry=self._registry,
+        )
+        self._briefing_fallbacks = counter(
+            "garmin_briefing_llm_fallbacks",
+            "Model replies thrown away in favour of the template, by reason.",
+            ["reason"],
+            registry=self._registry,
+        )
+        self._briefing_llm_duration = gauge(
+            "garmin_briefing_llm_duration_seconds",
+            "How long the last Ollama call took, in seconds.",
+            registry=self._registry,
+        )
+        self._briefing_checks = counter(
+            "garmin_briefing_checks",
+            "Morning checks run, by outcome. Not persisted: it is a liveness signal "
+            "for this process, so a restart correctly starts a new morning.",
+            ["result"],
+            registry=self._registry,
+        )
+
         self._mirrors: dict[str, int] = {name: 0 for name in _COUNTER_KEYS}
 
     # -- recording ---------------------------------------------------------
@@ -207,6 +279,30 @@ class Metrics:
             return
         self._latest_data.labels(kind=kind).set(epoch)
 
+    def set_briefing_window(self, *, start_epoch: float, deadline_epoch: float) -> None:
+        """Publish today's window: the 06:00 that opens it and the 10:45 deadline."""
+        self._briefing_window_start.set(start_epoch)
+        self._briefing_deadline.set(deadline_epoch)
+
+    def record_briefing_sent(self, source: str, epoch: float) -> None:
+        if source not in BRIEFING_SOURCES:
+            raise ValueError(f"unknown briefing source {source!r}")
+        self._briefings_sent.labels(source=source).inc()
+        self._last_briefing.set(epoch)
+
+    def count_briefing_fallback(self, reason: str) -> None:
+        if reason not in BRIEFING_FALLBACK_REASONS:
+            raise ValueError(f"unknown briefing fallback reason {reason!r}")
+        self._briefing_fallbacks.labels(reason=reason).inc()
+
+    def record_briefing_llm_duration(self, seconds: float) -> None:
+        self._briefing_llm_duration.set(max(0.0, seconds))
+
+    def count_briefing_check(self, result: str) -> None:
+        if result not in BRIEFING_CHECK_RESULTS:
+            raise ValueError(f"unknown briefing check result {result!r}")
+        self._briefing_checks.labels(result=result).inc()
+
     # -- persistence -------------------------------------------------------
 
     def snapshot(self) -> dict[str, int]:
@@ -236,6 +332,31 @@ class Metrics:
         self._add("files_failed", self._files_failed, counters.get("files_failed"))
         self._add("api_requests", self._api_requests, counters.get("api_requests"))
         self._add("slots_skipped", self._slots_skipped, counters.get("slots_skipped"))
+
+    def restore_briefing(self, metrics: Any) -> None:
+        """Re-apply the briefing numbers after a restart, from ``briefing_log``.
+
+        The log is the counter: one row per day, so ``count(*) where status='sent'``
+        is exactly what this process would have counted, and a fallback is a row
+        whose ``error`` starts with ``llm:``. ``--force`` resends the same row, so a
+        restart counts rows rather than sends -- a testing-only path.
+        """
+        if metrics is None:
+            return
+        for source, count in getattr(metrics, "sent_by_source", {}).items():
+            if source in BRIEFING_SOURCES and count:
+                self._briefings_sent.labels(source=source).inc(int(count))
+        for reason, count in getattr(metrics, "fallbacks_by_reason", {}).items():
+            if reason in BRIEFING_FALLBACK_REASONS and count:
+                self._briefing_fallbacks.labels(reason=reason).inc(int(count))
+        last_sent = getattr(metrics, "last_sent_at", None)
+        if last_sent is not None:
+            if last_sent.tzinfo is None:
+                last_sent = last_sent.replace(tzinfo=timezone.utc)
+            self._last_briefing.set(last_sent.timestamp())
+        llm_ms = getattr(metrics, "last_llm_ms", None)
+        if llm_ms is not None:
+            self._briefing_llm_duration.set(max(0.0, int(llm_ms) / 1000.0))
 
     def _add(self, key: str, metric: Any, stored: int | None) -> None:
         value = int(stored or 0)

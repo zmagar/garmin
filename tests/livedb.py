@@ -41,6 +41,7 @@ TABLES_TO_CLEAR: tuple[str, ...] = (
     "run_samples",
     "collector_state",
     "normalize_state",
+    "briefing_log",
 )
 
 #: The analysis thresholds back to their shipped defaults, so a test that edits

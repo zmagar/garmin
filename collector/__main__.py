@@ -7,6 +7,8 @@
     python -m collector backfill [--to YYYY-MM]      # month by month, newest first
     python -m collector serve                        # hourly cycles + /metrics
     python -m collector refresh-views [--force]      # refresh the materialized views
+    python -m collector briefing [--date D] [--dry-run] [--no-llm] [--force]
+                                                     # the morning briefing
 
 Logs go to stderr, one line per HTTP request plus one line per stored/skipped
 file. The single machine-readable summary line goes to stdout, so
@@ -28,8 +30,9 @@ import contextlib
 import logging
 import os
 import sys
-from datetime import date
+from datetime import date, datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from garmin.client import (
     AuthError,
@@ -39,7 +42,7 @@ from garmin.client import (
 )
 from garmin_personal_api import GarminPersonalApiError
 
-from .config import ConfigError, DbSettings, Settings, raw_dir_from_env
+from .config import BriefingSettings, ConfigError, DbSettings, Settings, raw_dir_from_env
 from .backfill import month_bounds
 from .sync import SyncError, one_line, sync
 
@@ -183,6 +186,39 @@ def _build_parser() -> argparse.ArgumentParser:
         "--force",
         action="store_true",
         help="refresh even if nothing looks changed",
+    )
+
+    briefing_parser = subparsers.add_parser(
+        "briefing",
+        help="build (and send) the morning briefing for one local date",
+        description=(
+            "Ask the Phase 4 views about one morning, render the template, optionally "
+            "let the local model reword it (and check what it said), then push it to "
+            "the phone. Normally the scheduler does this between 06:00 and 10:45; "
+            "this command is for a dry run and for when a morning went wrong."
+        ),
+    )
+    briefing_parser.add_argument(
+        "--date",
+        type=_iso_date,
+        default=None,
+        metavar="YYYY-MM-DD",
+        help="the local date to brief (default: today in analysis_config_text)",
+    )
+    briefing_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print the facts, the template, the model's text and the verdict; send nothing",
+    )
+    briefing_parser.add_argument(
+        "--no-llm",
+        action="store_true",
+        help="skip the model even when BRIEFING_LLM_MODEL is set",
+    )
+    briefing_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="ignore the once-per-day rule (and allow sending a past --date)",
     )
 
     subparsers.add_parser(
@@ -500,8 +536,9 @@ def _run_serve(args: argparse.Namespace) -> int:
     import threading
 
     from . import db
-    from .runcycle import POLICY_SKIP, local_now, run_cycle
-    from .serve import serve
+    from .briefing import run as briefing_run
+    from .runcycle import POLICY_SKIP, local_now, refresh_sleep_stage, run_cycle
+    from .serve import MorningSchedule, serve, window_epochs
 
     settings = Settings.from_env()
     db_settings = DbSettings.from_env()
@@ -509,6 +546,11 @@ def _run_serve(args: argparse.Namespace) -> int:
     if metrics is None:
         return code
 
+    #: The last briefing epoch, restored from the log and updated on every send, so
+    #: the window-start gauge can be published before the first check of the day.
+    last_briefing: dict[str, float | None] = {"epoch": None}
+
+    zone_name = (os.environ.get("TZ") or "").strip()
     try:
         with db.connect(db_settings) as conn:
             state = db.read_state(conn)
@@ -516,11 +558,118 @@ def _run_serve(args: argparse.Namespace) -> int:
             # A Gauge reads 0 from creation, so without this a restart looks like
             # a 6-hour outage until the first cycle finishes.
             metrics.restore_success(state.last_run_success_at)
+            # The briefing log is the counter for the briefing metrics, for the
+            # same reason: garmin_last_briefing_timestamp_seconds reads 0, and 0
+            # would fire GarminBriefingMissed after every restart.
+            restore = db.read_briefing_metrics(conn)
+            metrics.restore_briefing(restore)
+            if restore.last_sent_at is not None:
+                last_briefing["epoch"] = restore.last_sent_at.timestamp()
+            zone_name = db.read_time_zone(conn)
     except _database_failures() as exc:
         log.warning(
             "serve: cannot read collector_state yet (%s); counters start at 0",
             one_line(exc, FATAL_ERROR_LIMIT),
         )
+    if not zone_name:
+        zone_name = "UTC"
+        log.warning(
+            "serve: no time zone from the database yet, falling back to UTC; the "
+            "morning window will be wrong until migrate has run"
+        )
+    zone = ZoneInfo(zone_name)
+    container_zone = (os.environ.get("TZ") or "").strip()
+    if container_zone and container_zone != zone_name:
+        log.warning(
+            "serve: TZ=%s but analysis_config_text.time_zone=%s; the briefing "
+            "follows the database, the rest of the collector follows TZ",
+            container_zone,
+            zone_name,
+        )
+    briefing = BriefingSettings.from_env()
+    schedule = MorningSchedule(
+        window_start=briefing.window_start,
+        window_end=briefing.window_end,
+        every_min=briefing.every_min,
+        zone=zone,
+    )
+
+    def publish_window(local_now: Any) -> None:
+        """Publish today's 06:00 and 10:45 so the rule needs no time zone.
+
+        Only when the morning track exists: with no HA token there is no briefing to
+        miss, and an absent series is what keeps GarminBriefingMissed quiet.
+        """
+        if morning is None:
+            return
+        start_epoch, deadline_epoch = window_epochs(
+            local_now, schedule, last_briefing=last_briefing["epoch"]
+        )
+        metrics.set_briefing_window(
+            start_epoch=start_epoch, deadline_epoch=deadline_epoch
+        )
+
+    def sleep_is_loaded(conn: Any, day: Any) -> bool:
+        with conn.cursor() as cur:
+            cur.execute(
+                "select total_s is not null from sleep_daily where date = %s", (day,)
+            )
+            row = cur.fetchone()
+        return bool(row and row[0])
+
+    def morning_job() -> Any:
+        """One 15-minute check: the lock, the sleep refresh, the send."""
+        local_now = datetime.now(zone)
+        publish_window(local_now)
+        with db.connect(db_settings) as conn:
+            store = db.DbStateStore(conn, settings=db_settings)
+
+            def fetch_sleep() -> bool:
+                outcome = refresh_sleep_stage(
+                    store=store,
+                    settings=settings,
+                    day=local_now.date(),
+                    metrics=metrics,
+                    should_stop=stop.is_set,
+                )
+                if outcome.fatal:
+                    return False
+                return sleep_is_loaded(conn, local_now.date())
+
+            result = briefing_run.morning(
+                conn=conn,
+                settings=settings,
+                briefing=briefing,
+                metrics=metrics,
+                now=local_now,
+                store=store,
+                fetch_sleep=fetch_sleep,
+                allow_llm=True,
+            )
+            # Read today's row back rather than trusting this process's memory: a
+            # `briefing --force` in another container sends too, and the window-start
+            # gauge must follow it or the rule fires at 10:45 on a day that was sent.
+            row = db.read_briefing_row(conn, local_now.date())
+            if row is not None and row.sent_at is not None:
+                last_briefing["epoch"] = row.sent_at.timestamp()
+                publish_window(local_now)
+            return result
+
+    def note_morning(outcome: Any) -> None:
+        """The check counts its own outcome; here we remember the send and persist."""
+        if getattr(outcome, "action", None) == "sent":
+            last_briefing["epoch"] = datetime.now(zone).timestamp()
+            publish_window(datetime.now(zone))
+        persist_counters()
+
+    def note_morning_skipped(count: int) -> None:
+        for _ in range(max(0, count)):
+            metrics.count_briefing_check("skipped_overrun")
+        persist_counters()
+
+    morning = morning_job if briefing.can_send else None
+    if morning is None:
+        log.warning("serve: HA_TOKEN is not set, so the morning briefing is disabled")
     try:
         metrics.start_server(settings.metrics_port)
     except OSError as exc:
@@ -561,6 +710,7 @@ def _run_serve(args: argparse.Namespace) -> int:
         settings.raw_dir,
         settings.metrics_port,
     )
+    publish_window(datetime.now(zone))
     serve(
         cycle=lambda: run_cycle(
             settings=settings,
@@ -572,10 +722,67 @@ def _run_serve(args: argparse.Namespace) -> int:
         clock=local_now,
         stop_event=stop,
         on_skipped=note_skips,
+        morning=morning,
+        morning_schedule=schedule,
+        on_morning=note_morning,
+        on_morning_skipped=note_morning_skipped,
     )
     # A skipped slot and the last cycle's counters are only in memory until now.
     persist_counters()
     return 0
+
+
+def _run_briefing(args: argparse.Namespace) -> int:
+    """``collector briefing``: one explicit run of the morning briefing."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from . import db
+    from .briefing import run as briefing_run
+    from .config import BriefingSettings
+    from .runcycle import BUSY_MESSAGE
+
+    db_settings = DbSettings.from_env()
+    try:
+        briefing = BriefingSettings.from_env()
+    except ConfigError as exc:
+        log.error("briefing: %s", one_line(exc, FATAL_ERROR_LIMIT))
+        return 1
+    if not args.dry_run and not briefing.can_send:
+        log.error("briefing: HA_TOKEN is not set, so nothing can be sent (try --dry-run)")
+        return 1
+
+    try:
+        with db.connect(db_settings) as conn:
+            zone = ZoneInfo(db.read_time_zone(conn))
+            now = datetime.now(zone)
+            day = args.date or now.date()
+            if not args.dry_run and day != now.date() and not args.force:
+                log.error(
+                    "briefing: --date %s is not today; add --force to send it anyway",
+                    day,
+                )
+                return 2
+            store = db.DbStateStore(conn, settings=db_settings)
+            if not store.try_lock():
+                log.error("briefing: %s", BUSY_MESSAGE)
+                return 1
+            try:
+                result = briefing_run.run_once(
+                    conn=conn,
+                    briefing=briefing,
+                    day=day,
+                    now=now,
+                    allow_llm=not args.no_llm,
+                    force=args.force,
+                    dry_run=args.dry_run,
+                )
+            finally:
+                store.unlock()
+    except _database_failures() as exc:
+        log.error("briefing failed: %s", one_line(exc, FATAL_ERROR_LIMIT))
+        return 1
+    return 0 if result.action in ("sent", "dry_run") else 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -592,6 +799,8 @@ def main(argv: list[str] | None = None) -> int:
             return _run_normalize(args)
         if args.command == "run":
             return _run_once(args)
+        if args.command == "briefing":
+            return _run_briefing(args)
         if args.command == "backfill":
             return _run_backfill(args)
         if args.command == "serve":

@@ -34,7 +34,7 @@ services:
   #   docker compose run --rm collector {sync,run,backfill,migrate,normalize}
   collector:
     build: .
-    image: garmin-collector:phase3
+    image: garmin-collector:local
     working_dir: /app
     # Write raw/ and data/ as the host user so nothing ends up root-owned.
     user: "${UID:-1000}:${GID:-1000}"
@@ -62,6 +62,27 @@ services:
       # The API never reports the key's expiry; .env does. Empty = no gauge and
       # no GarminApiKeyExpiring rule.
       GARMIN_API_KEY_EXPIRES: ${GARMIN_API_KEY_EXPIRES:-}
+      # --- Phase 6: the morning briefing -----------------------------------
+      # Home Assistant. An empty token disables sending (and `serve` says so);
+      # `briefing --dry-run` still works without it.
+      HA_URL: ${HA_URL:-http://192.168.0.244:8123}
+      HA_TOKEN: ${HA_TOKEN:-}
+      HA_NOTIFY_SERVICE: ${HA_NOTIFY_SERVICE:-notify/mobile_app_alex_s_iphone_16}
+      HA_TIMEOUT_S: ${HA_TIMEOUT_S:-20}
+      BRIEFING_DASHBOARD_URL: ${BRIEFING_DASHBOARD_URL:-http://192.168.0.244:3000/d/garmin-morning}
+      # Ollama on the same host. Empty model = template only; a `cloud` model is
+      # refused, and so is a host that is not on the LAN.
+      BRIEFING_LLM_URL: ${BRIEFING_LLM_URL:-http://192.168.0.227:11434}
+      BRIEFING_LLM_MODEL: ${BRIEFING_LLM_MODEL:-hf.co/unsloth/gemma-4-26B-A4B-it-GGUF:UD-Q4_K_XL}
+      BRIEFING_LLM_TIMEOUT_S: ${BRIEFING_LLM_TIMEOUT_S:-90}
+      BRIEFING_LLM_KEEP_ALIVE: ${BRIEFING_LLM_KEEP_ALIVE:-5m}
+      # The morning window: first check, "send anyway" time, last attempt, last
+      # check (also the alert's deadline), and how often to look.
+      BRIEFING_WINDOW_START: ${BRIEFING_WINDOW_START:-06:00}
+      BRIEFING_SEND_ANYWAY: ${BRIEFING_SEND_ANYWAY:-10:00}
+      BRIEFING_LAST_ATTEMPT: ${BRIEFING_LAST_ATTEMPT:-10:30}
+      BRIEFING_WINDOW_END: ${BRIEFING_WINDOW_END:-10:45}
+      BRIEFING_CHECK_EVERY_MIN: ${BRIEFING_CHECK_EVERY_MIN:-15}
     volumes:
       - ./data:/data
       - ./raw:/app/raw
@@ -73,8 +94,10 @@ services:
 
   # Long-running: one `run` cycle an hour at :17 local, plus /metrics on :9466.
   scheduler:
-    build: .
-    image: garmin-collector:phase3
+    # Same image as `collector`, built once by it (`docker compose build` builds
+    # only services with a build: key). Two build: keys built it twice.
+    image: garmin-collector:local
+    pull_policy: never
     working_dir: /app
     user: "${UID:-1000}:${GID:-1000}"
     command: ["serve"]
@@ -85,6 +108,8 @@ services:
     environment:
       <<: *collector-env
       METRICS_PORT: ${METRICS_PORT:-9466}
+      # No *_created series: they double the counter count and nothing reads them.
+      PROMETHEUS_DISABLE_CREATED_SERIES: "True"
     # LAN interface only -- Prometheus on .244 scrapes this.
     ports:
       - "192.168.0.227:9466:9466"

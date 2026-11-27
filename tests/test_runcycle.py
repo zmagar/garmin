@@ -574,3 +574,45 @@ class LatestDataTests(CycleTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RefreshSleepStageTests(CycleTestCase):
+    """The morning check's data step, with the real (frozen) StageOutcome.
+
+    On .227 on 2026-11-27 every morning check raised "cannot assign to field
+    'requests'": the stage added to a frozen dataclass in place, and nothing
+    tested refresh_sleep_stage itself.
+    """
+
+    def refresh(self, **overrides):
+        from unittest import mock
+
+        kwargs = dict(
+            store=self.store,
+            settings=settings(),
+            day=TODAY,
+            metrics=self.metrics,
+            client_factory=lambda: FakeClient(1),
+            normalize_fn=self.normalize_fn,
+        )
+        kwargs.update(overrides)
+        with mock.patch("collector.sync.refresh_sleep_summaries",
+                        return_value=SyncStats(written=1)) as refresh:
+            outcome = runcycle.refresh_sleep_stage(**kwargs)
+        return outcome, refresh
+
+    def test_a_clean_refresh_adds_the_sync_to_the_normalize_outcome(self):
+        outcome, refresh = self.refresh()
+        refresh.assert_called_once()
+        self.assertFalse(outcome.fatal)
+        self.assertEqual(outcome.requests, 1)
+        self.assertEqual(outcome.written, 10 + 1)      # normalize rows + the file
+        self.assertEqual(outcome.failed_files, 0)
+        self.assertEqual(len(self.normalize_calls), 1)
+        self.assertEqual(len(self.store.refreshed), 1)
+
+    def test_contained_failures_are_summed(self):
+        self.normalize_stats = SimpleNamespace(failed=2, rows=0, stopped=False)
+        outcome, _ = self.refresh()
+        self.assertEqual(outcome.failed_files, 2)
+        self.assertFalse(outcome.fatal)

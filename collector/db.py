@@ -25,6 +25,8 @@ from .config import DbSettings
 
 __all__ = [
     "ADVISORY_LOCK_KEY",
+    "BriefingMetrics",
+    "BriefingRow",
     "COLLECTOR_LOCK_KEY",
     "CollectorState",
     "DbError",
@@ -34,14 +36,19 @@ __all__ = [
     "STATE_COUNTERS",
     "REFRESH_TARGETS",
     "UPSERT_CHUNK_ROWS",
+    "claim_briefing",
     "connect",
     "connect_autocommit",
     "database_errors",
+    "finish_briefing",
     "last_success_at",
     "latest_data_epochs",
     "migrate",
     "now",
+    "read_briefing_metrics",
+    "read_briefing_row",
     "read_state",
+    "read_time_zone",
     "refresh_views",
     "set_last_success_at",
     "try_lock",
@@ -652,3 +659,167 @@ class DbStateStore:
 
     def unlock(self) -> None:
         unlock(self._conn)
+
+
+# ---------------------------------------------------------------------------
+# The briefing log (migrations/008_briefing.sql)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class BriefingRow:
+    """One day's briefing state, as the morning check needs it."""
+
+    date: date
+    status: str
+    source: str | None
+    attempts: int
+    sent_at: datetime | None
+    error: str | None
+
+    @property
+    def sent(self) -> bool:
+        return self.status == "sent"
+
+
+@dataclass(frozen=True)
+class BriefingMetrics:
+    """What the briefing metrics are restored from, straight out of the log."""
+
+    sent_by_source: dict[str, int]
+    fallbacks_by_reason: dict[str, int]
+    last_sent_at: datetime | None
+    last_llm_ms: int | None
+
+
+def read_time_zone(conn: Any) -> str:
+    """The IANA zone ``analysis_config_text`` holds; the project's definition of local.
+
+    The container's ``TZ`` and this must agree -- "today" in the briefing has to be
+    the same day ``readiness_daily`` is keyed on. ``serve`` warns when they differ.
+    """
+    with conn.cursor() as cur:
+        cur.execute("select value from analysis_config_text where key = 'time_zone'")
+        row = cur.fetchone()
+    if row is None or not str(row[0]).strip():
+        raise DbError("analysis_config_text has no time_zone row; run `collector migrate`")
+    return str(row[0]).strip()
+
+
+def read_briefing_row(conn: Any, day: date) -> BriefingRow | None:
+    with conn.cursor() as cur:
+        cur.execute(
+            "select date, status, source, attempts, sent_at, error "
+            "from briefing_log where date = %s",
+            (day,),
+        )
+        row = cur.fetchone()
+    if row is None:
+        return None
+    return BriefingRow(
+        date=row[0], status=row[1], source=row[2], attempts=row[3],
+        sent_at=row[4], error=row[5],
+    )
+
+
+def claim_briefing(conn: Any, day: date, *, force: bool = False) -> int | None:
+    """Claim today's briefing. ``None`` means someone already sent it.
+
+    One statement, so two callers cannot both win: a row whose status is already
+    ``sent`` is not claimable, a ``failed`` one is, and the attempt counter moves
+    for every claim. The returned number is the attempt this caller just started.
+
+    Two deliberate exceptions, both narrow:
+
+    * ``force`` (``briefing --force``) may claim a ``sent`` row again. Without it the
+      flag would be a no-op, because the row it wants to re-send is the one the
+      guard exists to protect.
+    * a row stuck in ``sending`` is claimable again after ten minutes, so a process
+      killed mid-push cannot block the day forever. A retry never lands in
+      ``sending`` (a failed attempt records ``failed``), so only a crash can leave
+      one there, and ten minutes is less than the fifteen-minute tick.
+    """
+    with conn.transaction(), conn.cursor() as cur:
+        cur.execute(
+            "insert into briefing_log (date, status, attempts, updated_at) "
+            "values (%s, 'sending', 1, now()) "
+            "on conflict (date) do update "
+            "   set status = 'sending', attempts = briefing_log.attempts + 1, "
+            "       updated_at = now() "
+            " where %s "
+            "    or (briefing_log.status <> 'sent' "
+            "        and (briefing_log.status <> 'sending' "
+            "             or briefing_log.updated_at < now() - interval '10 minutes')) "
+            "returning attempts",
+            (day, force),
+        )
+        row = cur.fetchone()
+    return None if row is None else int(row[0])
+
+
+def finish_briefing(
+    conn: Any,
+    day: date,
+    *,
+    status: str,
+    source: str | None = None,
+    title: str | None = None,
+    body: str | None = None,
+    llm_model: str | None = None,
+    llm_ms: int | None = None,
+    error: str | None = None,
+    sent: bool = False,
+) -> None:
+    """Record the outcome of one attempt.
+
+    A ``None`` argument leaves that column alone: ``gave_up`` must not erase the text
+    of the last attempt, which is the only record of what was tried.
+    """
+    with conn.transaction(), conn.cursor() as cur:
+        cur.execute(
+            "update briefing_log set "
+            "       status = %s, "
+            "       source = coalesce(%s, source), "
+            "       title = coalesce(%s, title), "
+            "       body = coalesce(%s, body), "
+            "       llm_model = coalesce(%s, llm_model), "
+            "       llm_ms = coalesce(%s, llm_ms), "
+            "       error = %s, "
+            "       updated_at = now(), "
+            "       sent_at = case when %s then now() else sent_at end "
+            " where date = %s",
+            (status, source, title, body, llm_model, llm_ms, error, sent, day),
+        )
+
+
+def read_briefing_metrics(conn: Any) -> BriefingMetrics:
+    """The restore source for the briefing metrics: the log is the counter.
+
+    Fallbacks are counted from rows that were **sent**: a fallback that then failed to
+    send is recorded with the send error, which is the more useful half of the story,
+    and its live counter is not restored here.
+    """
+    with conn.cursor() as cur:
+        cur.execute(
+            "select coalesce(source, 'template'), count(*) from briefing_log "
+            " where status = 'sent' group by 1"
+        )
+        sent = {str(name): int(count) for name, count in cur.fetchall()}
+        cur.execute(
+            "select split_part(error, ':', 2), count(*) from briefing_log "
+            " where error like 'llm:%%' group by 1"
+        )
+        fallbacks = {str(name): int(count) for name, count in cur.fetchall() if name}
+        cur.execute("select max(sent_at) from briefing_log where status = 'sent'")
+        last_sent = cur.fetchone()[0]
+        cur.execute(
+            "select llm_ms from briefing_log where llm_ms is not null "
+            " order by updated_at desc limit 1"
+        )
+        row = cur.fetchone()
+    return BriefingMetrics(
+        sent_by_source=sent,
+        fallbacks_by_reason=fallbacks,
+        last_sent_at=last_sent,
+        last_llm_ms=None if row is None else int(row[0]),
+    )

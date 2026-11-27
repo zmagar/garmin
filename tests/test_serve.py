@@ -10,7 +10,15 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
-from collector.serve import SCHEDULE_MINUTE, count_slots, next_slot, serve
+from collector.serve import (
+    MorningSchedule,
+    SCHEDULE_MINUTE,
+    count_slots,
+    next_slot,
+    serve,
+)
+from datetime import time
+
 from tests.support import QuietLogs
 
 
@@ -221,6 +229,129 @@ class ServeConstantsTests(unittest.TestCase):
     def test_the_schedule_minute_is_seventeen(self):
         # Deliberately not :00 -- everything else on the box fires on the hour.
         self.assertEqual(SCHEDULE_MINUTE, 17)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class MorningTrackTests(QuietLogs):
+    """The 15-minute briefing check, in the same loop as the hourly cycle."""
+
+    def schedule(self):
+        return MorningSchedule(
+            window_start=time(6, 0), window_end=time(10, 45), every_min=15,
+            zone=timezone.utc,
+        )
+
+    def serve(self, *, cycle, morning, max_cycles=3, set_after=None, step_s=60.0,
+              on_morning_skipped=None, start=None, startup_cycle=True):
+        clock = FakeClock(start or START)
+        stop = FakeStop(clock, step_s=step_s, set_after=set_after)
+        stats = serve(
+            cycle=cycle,
+            clock=clock,
+            stop_event=stop,
+            minute=17,
+            startup_cycle=startup_cycle,
+            max_cycles=max_cycles,
+            morning=morning,
+            morning_schedule=self.schedule(),
+            on_morning_skipped=on_morning_skipped,
+        )
+        return stats, clock
+
+    def test_the_morning_check_runs_inside_the_window(self):
+        ran: list[str] = []
+
+        def morning():
+            ran.append("check")
+            return SimpleNamespace(action="waiting")
+
+        def cycle():
+            ran.append("cycle")
+
+        # 05:50 UTC: the first thing due is 06:00 (the check), not 06:17 (the cycle).
+        stats, _clock = self.serve(
+            cycle=cycle, morning=morning, max_cycles=2,
+            start=datetime(2026, 11, 24, 5, 50, tzinfo=timezone.utc),
+        )
+        self.assertEqual(ran[0], "cycle")      # the startup cycle
+        self.assertEqual(ran[1], "check")      # 06:00, before the 06:17 cycle
+        self.assertGreaterEqual(stats.morning_checks, 1)
+
+    def test_no_check_outside_the_window(self):
+        ran: list[str] = []
+
+        def morning():
+            ran.append("check")
+            return SimpleNamespace(action="waiting")
+
+        def cycle():
+            ran.append("cycle")
+
+        # 11:00 UTC is past 10:45: the next check is tomorrow at 06:00, so a run of
+        # two cycles sees none.
+        stats, _clock = self.serve(
+            cycle=cycle, morning=morning, max_cycles=2,
+            start=datetime(2026, 11, 24, 11, 0, tzinfo=timezone.utc),
+        )
+        self.assertEqual(ran.count("check"), 0)
+        self.assertEqual(stats.morning_checks, 0)
+
+    def test_a_busy_check_is_counted_and_does_not_stop_the_loop(self):
+        def morning():
+            return SimpleNamespace(action="busy")
+
+        stats, _clock = self.serve(
+            cycle=lambda: None, morning=morning, max_cycles=2,
+            start=datetime(2026, 11, 24, 5, 50, tzinfo=timezone.utc),
+        )
+        self.assertGreaterEqual(stats.morning_busy, 1)
+        self.assertGreaterEqual(stats.morning_skipped, 1)
+        self.assertGreaterEqual(stats.cycles, 2)
+
+    def test_a_long_cycle_swallows_checks_and_counts_them(self):
+        skipped: list[int] = []
+        clock = FakeClock(datetime(2026, 11, 24, 6, 16, tzinfo=timezone.utc))
+
+        def cycle():
+            # A cycle that takes forty minutes: 06:30 and 06:45 are never due.
+            clock.advance(40 * 60)
+
+        stop = FakeStop(clock, step_s=60.0, set_after=4)
+        stats = serve(
+            cycle=cycle,
+            clock=clock,
+            stop_event=stop,
+            minute=17,
+            startup_cycle=False,
+            max_cycles=2,
+            morning=lambda: SimpleNamespace(action="waiting"),
+            morning_schedule=self.schedule(),
+            on_morning_skipped=skipped.append,
+        )
+        self.assertEqual(sum(skipped), stats.morning_skipped)
+        self.assertGreaterEqual(stats.morning_skipped, 2)
+
+    def test_the_hourly_cycle_still_runs_when_a_morning_track_exists(self):
+        stats, _clock = self.serve(
+            cycle=lambda: None,
+            morning=lambda: SimpleNamespace(action="waiting"),
+            max_cycles=2,
+            start=datetime(2026, 11, 24, 11, 0, tzinfo=timezone.utc),
+        )
+        self.assertEqual(stats.cycles, 2)
+
+    def test_a_raising_check_is_logged_and_survived(self):
+        def morning():
+            raise RuntimeError("boom")
+
+        stats, _clock = self.serve(
+            cycle=lambda: None, morning=morning, max_cycles=2,
+            start=datetime(2026, 11, 24, 5, 50, tzinfo=timezone.utc),
+        )
+        self.assertGreaterEqual(stats.morning_checks, 1)
 
 
 if __name__ == "__main__":

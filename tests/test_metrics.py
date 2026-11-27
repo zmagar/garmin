@@ -20,6 +20,9 @@ from datetime import date, datetime, timezone
 
 from collector import metrics as metrics_module
 from collector.metrics import (
+    BRIEFING_CHECK_RESULTS,
+    BRIEFING_FALLBACK_REASONS,
+    BRIEFING_SOURCES,
     DEFAULT_METRICS_PORT,
     LATEST_DATA_KINDS,
     STAGES,
@@ -278,6 +281,104 @@ class ServerTests(unittest.TestCase):
             self.assertIn("garmin_last_run_attempt_timestamp_seconds 1234.0", body)
         finally:
             server.server_close()
+
+
+@unittest.skipUnless(HAVE_PROMETHEUS, "prometheus_client is not installed here")
+class BriefingMetricsTests(unittest.TestCase):
+    """The briefing's numbers, and the restore that makes a restart invisible."""
+
+    def setUp(self) -> None:
+        prometheus = metrics_module._prometheus()
+        self.metrics = Metrics(registry=prometheus.CollectorRegistry())
+
+    def test_the_window_is_published_as_two_epochs(self):
+        self.metrics.set_briefing_window(start_epoch=1800021600.0, deadline_epoch=1800038700.0)
+        text = exposition(self.metrics)
+        self.assertEqual(
+            sample_value(text, "garmin_briefing_window_start_timestamp_seconds"),
+            1800021600.0,
+        )
+        self.assertEqual(
+            sample_value(text, "garmin_briefing_deadline_timestamp_seconds"), 1800038700.0
+        )
+
+    def test_a_send_records_the_source_the_timestamp_and_the_duration(self):
+        self.metrics.record_briefing_llm_duration(0.812)
+        self.metrics.record_briefing_sent("llm", 1800025200.0)
+        text = exposition(self.metrics)
+        self.assertEqual(
+            sample_value(text, "garmin_briefings_sent_total", '{source="llm"}'), 1.0
+        )
+        self.assertEqual(
+            sample_value(text, "garmin_last_briefing_timestamp_seconds"), 1800025200.0
+        )
+        self.assertAlmostEqual(
+            sample_value(text, "garmin_briefing_llm_duration_seconds"), 0.812, places=6
+        )
+
+    def test_an_unknown_label_is_rejected_loudly(self):
+        with self.assertRaises(ValueError):
+            self.metrics.record_briefing_sent("cloud", 1.0)
+        with self.assertRaises(ValueError):
+            self.metrics.count_briefing_fallback("because")
+        with self.assertRaises(ValueError):
+            self.metrics.count_briefing_check("nonsense")
+
+    def test_every_check_result_has_a_label(self):
+        for result in BRIEFING_CHECK_RESULTS:
+            self.metrics.count_briefing_check(result)
+        text = exposition(self.metrics)
+        for result in BRIEFING_CHECK_RESULTS:
+            self.assertEqual(
+                sample_value(text, "garmin_briefing_checks_total",
+                             f'{{result="{result}"}}'), 1.0
+            )
+
+    def test_the_restore_reads_the_log(self):
+        class Row:
+            sent_by_source = {"template": 2, "llm": 3}
+            fallbacks_by_reason = {"number": 1, "timeout": 2}
+            last_sent_at = datetime(2026, 11, 26, 15, 5, tzinfo=timezone.utc)
+            last_llm_ms = 812
+
+        self.metrics.restore_briefing(Row())
+        text = exposition(self.metrics)
+        self.assertEqual(
+            sample_value(text, "garmin_briefings_sent_total", '{source="template"}'), 2.0
+        )
+        self.assertEqual(
+            sample_value(text, "garmin_briefings_sent_total", '{source="llm"}'), 3.0
+        )
+        self.assertEqual(
+            sample_value(text, "garmin_briefing_llm_fallbacks_total", '{reason="number"}'),
+            1.0,
+        )
+        self.assertEqual(
+            sample_value(text, "garmin_briefing_llm_fallbacks_total", '{reason="timeout"}'),
+            2.0,
+        )
+        self.assertAlmostEqual(
+            sample_value(text, "garmin_briefing_llm_duration_seconds"), 0.812, places=6
+        )
+        # 2026-11-26T15:05Z, and not 0 -- which is what a fresh process would say.
+        self.assertEqual(
+            sample_value(text, "garmin_last_briefing_timestamp_seconds"), 1795705500.0
+        )
+
+    def test_restoring_nothing_leaves_the_zero_that_would_fire_the_rule(self):
+        self.metrics.restore_briefing(None)
+        text = exposition(self.metrics)
+        self.assertEqual(
+            sample_value(text, "garmin_last_briefing_timestamp_seconds"), 0.0
+        )
+
+    def test_the_sources_and_reasons_are_the_documented_ones(self):
+        self.assertEqual(BRIEFING_SOURCES, ("template", "llm"))
+        self.assertEqual(
+            BRIEFING_FALLBACK_REASONS,
+            ("timeout", "http", "conn", "parse", "empty", "length", "light", "number",
+             "refused"),
+        )
 
 
 class MetricsUnavailableTests(unittest.TestCase):

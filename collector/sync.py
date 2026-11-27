@@ -76,6 +76,7 @@ __all__ = [
     "month_spans",
     "month_start",
     "one_line",
+    "refresh_sleep_summaries",
     "sync",
 ]
 
@@ -278,6 +279,43 @@ def _decide_month(
         # days are complete. The refetch stamps a fresh mtime, so this fires once.
         return True, "incomplete"
     return False, "exists"
+
+
+def refresh_sleep_summaries(
+    *, client: Any, raw_dir: Path | str, day: date, today: date | None = None
+) -> SyncStats:
+    """Re-read **this month's** sleep summaries: one request, one file.
+
+    This is what the 06:00-10:00 morning check runs while it waits for the watch to
+    sync. Two reasons it is not a ``sync()`` call:
+
+    * ``sync()`` walks five range endpoints per month plus the activity lists; the
+      check needs exactly one request, every 15 minutes.
+    * ``sync()``'s ``_decide_month()`` is allowed to answer ``exists`` and skip (for
+      example with ``REFRESH_DAYS=0``), and the check must not depend on that.
+
+    Everything else is the Phase 1 behaviour unchanged: the same file name, the same
+    atomic write, the same freshly stamped mtime -- which is what keeps the
+    "stored while the month was still open" rule firing once after the month ends,
+    and what lets the next ``normalize`` see exactly this one file.
+    """
+    raw_dir = Path(raw_dir)
+    today = day if today is None else today
+    if day > today:
+        raise SyncError(f"cannot refresh sleep for {day}: it is in the future")
+    span = MonthSpan(start=month_start(day), end=month_end(day), request_end=min(day, today))
+    path = raw_dir / "sleep_summaries" / span.name
+    stats = SyncStats()
+    log.info("sleep refresh: %s (%s)", path.relative_to(raw_dir), span.label)
+    entries = _guarded(
+        stats,
+        f"sleep summaries {span.label}",
+        lambda: client.sleep_summaries(span.start, span.request_end),
+    )
+    if entries is MISSING:
+        return stats
+    _write_json(path, entries, stats, raw_dir, "morning check")
+    return stats
 
 
 def _stop_requested(should_stop: Callable[[], bool] | None, stats: SyncStats) -> bool:

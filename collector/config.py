@@ -8,11 +8,18 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, time
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-__all__ = ["ConfigError", "DEFAULT_TOKEN_CACHE_FILE", "DbSettings", "Settings", "raw_dir_from_env"]
+__all__ = [
+    "BriefingSettings",
+    "ConfigError",
+    "DEFAULT_TOKEN_CACHE_FILE",
+    "DbSettings",
+    "Settings",
+    "raw_dir_from_env",
+]
 
 DEFAULT_TOKEN_CACHE_FILE = "/data/token.json"
 DEFAULT_RAW_DIR = "raw"
@@ -22,6 +29,24 @@ DEFAULT_TIMEOUT_S = 30.0
 DEFAULT_PAGE_LIMIT = 20
 DEFAULT_REFRESH_DAYS = 2
 DEFAULT_METRICS_PORT = 9466
+
+#: The morning briefing. Everything here is environment, not `analysis_config`:
+#: the analysis table exists so the *views* (and Grafana) can read a threshold in
+#: SQL, and none of these is read by a view. Timing and HTTP belong to the
+#: deployment, exactly like REFRESH_DAYS and METRICS_PORT.
+DEFAULT_HA_URL = "http://192.168.0.244:8123"
+DEFAULT_HA_NOTIFY_SERVICE = "notify/mobile_app_alex_s_iphone_16"
+DEFAULT_HA_TIMEOUT_S = 20.0
+DEFAULT_DASHBOARD_URL = "http://192.168.0.244:3000/d/garmin-morning"
+DEFAULT_LLM_URL = "http://192.168.0.227:11434"
+DEFAULT_LLM_MODEL = "hf.co/unsloth/gemma-4-26B-A4B-it-GGUF:UD-Q4_K_XL"
+DEFAULT_LLM_TIMEOUT_S = 90.0
+DEFAULT_LLM_KEEP_ALIVE = "5m"
+DEFAULT_WINDOW_START = "06:00"
+DEFAULT_SEND_ANYWAY = "10:00"
+DEFAULT_LAST_ATTEMPT = "10:30"
+DEFAULT_WINDOW_END = "10:45"
+DEFAULT_CHECK_EVERY_MIN = 15
 
 #: Postgres defaults match the `db` service in docker-compose.yml. psycopg reads
 #: the same PG* names itself, but they are resolved here so `migrate` can print
@@ -35,6 +60,16 @@ DEFAULT_CONNECT_TIMEOUT_S = 10
 
 class ConfigError(RuntimeError):
     """A required setting is missing or a value is out of range."""
+
+
+def _clock_setting(env: Mapping[str, str], name: str, default: str) -> time:
+    """Read an optional ``HH:MM`` setting (local wall clock)."""
+    raw = str(env.get(name) or "").strip() or default
+    try:
+        hour, minute = raw.split(":")
+        return time(int(hour), int(minute))
+    except (ValueError, AttributeError):
+        raise ConfigError(f"{name}={raw!r} is not a time in HH:MM form") from None
 
 
 def _iso_date_setting(env: Mapping[str, str], name: str) -> date | None:
@@ -183,3 +218,77 @@ class DbSettings:
                 maximum=60,
             ),
         )
+
+
+@dataclass(frozen=True)
+class BriefingSettings:
+    """Everything the morning briefing needs from the environment.
+
+    ``llm_model`` empty means "template only": no request, and no fallback counted,
+    because nothing was attempted. A model whose name contains ``cloud`` is refused
+    here (and again before every call) so health data cannot leave the house by a
+    copy-paste.
+    """
+
+    ha_url: str
+    ha_token: str = field(repr=False)
+    ha_service: str
+    ha_timeout_s: float
+    dashboard_url: str
+    llm_url: str
+    llm_model: str
+    llm_timeout_s: float
+    llm_keep_alive: str
+    window_start: time
+    send_anyway: time
+    last_attempt: time
+    window_end: time
+    every_min: int
+
+    @classmethod
+    def from_env(cls, environ: Mapping[str, str] | None = None) -> "BriefingSettings":
+        env = os.environ if environ is None else environ
+        settings = cls(
+            ha_url=(env.get("HA_URL") or DEFAULT_HA_URL).strip().rstrip("/"),
+            ha_token=(env.get("HA_TOKEN") or "").strip(),
+            ha_service=(env.get("HA_NOTIFY_SERVICE") or DEFAULT_HA_NOTIFY_SERVICE)
+            .strip()
+            .strip("/"),
+            ha_timeout_s=_number(
+                env, "HA_TIMEOUT_S", DEFAULT_HA_TIMEOUT_S, float, minimum=1.0
+            ),
+            dashboard_url=(env.get("BRIEFING_DASHBOARD_URL") or DEFAULT_DASHBOARD_URL).strip(),
+            llm_url=(env.get("BRIEFING_LLM_URL") or DEFAULT_LLM_URL).strip().rstrip("/"),
+            llm_model=(env.get("BRIEFING_LLM_MODEL", DEFAULT_LLM_MODEL) or "").strip(),
+            llm_timeout_s=_number(
+                env, "BRIEFING_LLM_TIMEOUT_S", DEFAULT_LLM_TIMEOUT_S, float, minimum=1.0
+            ),
+            llm_keep_alive=(env.get("BRIEFING_LLM_KEEP_ALIVE") or DEFAULT_LLM_KEEP_ALIVE).strip(),
+            window_start=_clock_setting(env, "BRIEFING_WINDOW_START", DEFAULT_WINDOW_START),
+            send_anyway=_clock_setting(env, "BRIEFING_SEND_ANYWAY", DEFAULT_SEND_ANYWAY),
+            last_attempt=_clock_setting(env, "BRIEFING_LAST_ATTEMPT", DEFAULT_LAST_ATTEMPT),
+            window_end=_clock_setting(env, "BRIEFING_WINDOW_END", DEFAULT_WINDOW_END),
+            every_min=_number(
+                env, "BRIEFING_CHECK_EVERY_MIN", DEFAULT_CHECK_EVERY_MIN, int,
+                minimum=1, maximum=180,
+            ),
+        )
+        # A model that lives anywhere but here is refused at load, not at 06:00.
+        from .briefing import llm as briefing_llm
+
+        if settings.llm_model:
+            briefing_llm.assert_local_model(settings.llm_model)
+            briefing_llm.assert_local_url(settings.llm_url)
+        return settings
+
+    @property
+    def can_send(self) -> bool:
+        """A push needs a token; without one, only ``--dry-run`` works."""
+        return bool(self.ha_token)
+
+    @property
+    def llm_enabled(self) -> bool:
+        return bool(self.llm_model)
+
+    def llm_seconds(self) -> float:
+        return self.llm_timeout_s

@@ -271,13 +271,47 @@ only; `ha/garmin_alerts.yaml` is the automation that calls
 
 Later: put Grafana behind Authentik OIDC (already on the rollout list).
 
-## Phase 6 — Morning briefing (confirmed) + extras
+## Phase 6 — The morning briefing — built
 
-- **Morning briefing:** n8n on `.227`. Sleep data only exists after the watch syncs in the morning, so the briefing doesn't run at a fixed time. From 6:00 the collector checks every 15 min for today's sleep record. Once it lands (or at 10:00 as a fallback, saying sleep is missing), it triggers n8n, which pulls the readiness/sleep/runs views, has Ollama write a 4–6 line summary, and sends it. The model only rewords the numbers it's given; it doesn't calculate. One briefing per day (dedupe on date).
-- **Home Assistant:** a small REST endpoint (or MQTT) exposing `readiness`, `sleep_total_h`, `hrv_status` as sensors.
-- **Runner Sidekick:** If I still want its phone app, write a connector for it that reads from this DB instead of logging in to Garmin.
+> Design, every line of the template and the full prompt: `docs/PHASE6_PLAN.md`
+> (approved 2026-11-26). Verification, batch by batch: `docs/PHASE6_VERIFY.md`.
+> **No n8n**: it lives in the collector, under the same tests and review as
+> Phases 1–5.
 
----
+Between **06:00 and 10:45 local** the scheduler checks every **15 minutes**, in the
+same single-threaded loop as the `:17` cycle and under the same advisory lock:
+
+1. one Garmin request for this month's `sleep_summaries`, written over the same file
+   (`sync.refresh_sleep_summaries`), then the incremental `normalize`;
+2. if today's `sleep_daily` row has a `total_s`, or it is past 10:00, build and send;
+   otherwise wait for the next tick — 19 of the 20 ticks do nothing;
+3. a failed push is retried at the next tick until 10:30; at 10:45 the day is
+   `gave_up` and `GarminBriefingMissed` takes over.
+
+**The template is the source of truth.** `collector/briefing/facts.py` reads the
+views (`readiness_daily`, `sleep_vs_baseline`, `hrv_vs_baseline`, `training_load`,
+`runs_overview`), `message.py` renders a title of at most 40 characters and four
+lines, and every missing input says so in words. The optional Ollama reword
+(`BRIEFING_LLM_MODEL`, default the local gemma) may only restate it: `guard.py`
+extracts every number, normalises it (`7.50` = `7.5`, `106%` = `106 %`, `6:42` stays
+`6:42`), and throws the reply away — sending the template instead — if a number was
+added, dropped or changed, if the verdict word is wrong, or if it is too long. A
+model whose name contains `cloud`, or a host that is not on the LAN, is refused
+before a byte is sent.
+
+The push is `POST /api/services/notify/mobile_app_alex_s_iphone_16` on Home
+Assistant, with `data.url` opening the morning dashboard and both `data.group` and
+`data.push["thread-id"]` naming the thread. `briefing_log` (one row per local date)
+is the audit trail *and* the once-a-day lock; its `grafana_ro` grant is revoked
+explicitly, because `002`'s default privileges would have handed it over.
+
+`python -m collector briefing [--date D] [--dry-run] [--no-llm] [--force]` runs it by
+hand. Metrics: last briefing timestamp, window start, deadline, sends by source,
+LLM fallbacks by reason, last LLM duration, checks by outcome — the first four
+restored from `briefing_log` at startup, because a label-less gauge reads 0 and 0
+would fire the alert after every restart.
+
+Out of scope, still: Home Assistant sensors and the Runner Sidekick connector.
 
 ## Repo layout
 
@@ -394,6 +428,30 @@ garmin/                  # repo root → deployed to /opt/docker/garmin
   password comes from `GARMIN_GRAFANA_RO_PASSWORD` in `.244`'s monitoring `.env`;
   the HA webhook URL is only in `/opt/docker/monitoring/alertmanager/secrets/`
   (owner 65534, mode 600).
+- 2026-11-26 — **Phase 6 briefing lives in the collector, not n8n.** One process
+  already holds the lock, the clock and the database connection; a second scheduler
+  on the same host would need its own mutual exclusion and its own idea of "today".
+- 2026-11-26 — **The morning check is one Garmin request** (`sleep_summaries`, this
+  month), not a `sync` call: five endpoints every 15 minutes would be 100 requests a
+  morning, and `REFRESH_DAYS=0` would make `sync` skip the file it must refresh.
+- 2026-11-26 — **The template is the source of truth; the model only rewords.** Any
+  reply that adds, drops or changes a number, or changes the verdict word, is
+  discarded in favour of the template and counted by reason. Health data never
+  leaves the LAN: `cloud` models and non-private hosts are refused twice.
+- 2026-11-26 — **The verdict word is its own first line** in the model's reply: that
+  is what makes "the light must match" checkable, and it is stripped before sending.
+  "Rest" is not scanned anywhere in the reply ("the rest of the night" is not a
+  verdict); the scan uses ready/caution/red/yellow/green/unknown as whole words.
+- 2026-11-26 — **The briefing-missed rule compares two epochs the collector
+  publishes** (today's 06:00 window start and today's 10:45 deadline), so PromQL
+  needs no time zone and DST is solved once, in Python. `last < deadline` would have
+  fired every morning after a normal 07:00 send.
+- 2026-11-26 — **`briefing_log` is readable by nobody but the collector.** `002`'s
+  `alter default privileges` grants `grafana_ro` SELECT on new tables; `008` revokes
+  it, because the body column is health data and the numbers Grafana wants are on
+  `/metrics`.
+
+---
 
 ## Open questions for me
 
