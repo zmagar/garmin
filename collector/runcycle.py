@@ -20,6 +20,7 @@ unit-tested offline.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import logging
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
@@ -535,9 +536,14 @@ def refresh_sleep_stage(
     outcome = _normalize_stage(
         store=store, settings=settings, normalize_fn=normalize_fn, should_stop=should_stop
     )
-    outcome.requests += requests
-    outcome.written += int(getattr(stats, "written", 0) or 0)
-    outcome.failed_files += int(getattr(stats, "failed", 0) or 0)
+    # StageOutcome is frozen: build a new one. (In-place += raised "cannot assign
+    # to field 'requests'" on .227 on 2026-11-27 and every morning check died.)
+    outcome = dataclasses.replace(
+        outcome,
+        requests=outcome.requests + requests,
+        written=outcome.written + int(getattr(stats, "written", 0) or 0),
+        failed_files=outcome.failed_files + int(getattr(stats, "failed", 0) or 0),
+    )
     if metrics is not None:
         metrics.count_api_requests(outcome.requests)
         metrics.count_files_failed(outcome.failed_files)
