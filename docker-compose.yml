@@ -34,7 +34,7 @@ services:
   #   docker compose run --rm collector {sync,run,backfill,migrate,normalize}
   collector:
     build: .
-    image: garmin-collector:phase3
+    image: garmin-collector:local
     working_dir: /app
     # Write raw/ and data/ as the host user so nothing ends up root-owned.
     user: "${UID:-1000}:${GID:-1000}"
@@ -94,8 +94,10 @@ services:
 
   # Long-running: one `run` cycle an hour at :17 local, plus /metrics on :9466.
   scheduler:
-    build: .
-    image: garmin-collector:phase3
+    # Same image as `collector`, built once by it (`docker compose build` builds
+    # only services with a build: key). Two build: keys built it twice.
+    image: garmin-collector:local
+    pull_policy: never
     working_dir: /app
     user: "${UID:-1000}:${GID:-1000}"
     command: ["serve"]
@@ -106,6 +108,8 @@ services:
     environment:
       <<: *collector-env
       METRICS_PORT: ${METRICS_PORT:-9466}
+      # No *_created series: they double the counter count and nothing reads them.
+      PROMETHEUS_DISABLE_CREATED_SERIES: "True"
     # LAN interface only -- Prometheus on .244 scrapes this.
     ports:
       - "192.168.0.227:9466:9466"
