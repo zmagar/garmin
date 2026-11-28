@@ -104,7 +104,7 @@ anyone reads the trend.
 | `hr_rest_bpm` | `wellness_daily.resting_hr_bpm`, median | the `fitness_rest_window_days` (7) days **before** the run's local date; needs `fitness_rest_days_min` (3) non-null days, else no estimate |
 | `hr_max_bpm` | `analysis_config.fitness_hr_max_bpm` if > 0, else the highest `runs.max_hr_bpm` | the fallback looks back `fitness_hr_max_lookback_days` (365) days **up to and including** the run's date — never into the future, or the oracle could not reproduce it |
 | plausibility | `fitness_hr_max_min_bpm` (150), `fitness_hr_max_max_bpm` (210) | outside that band, or `hr_max < hr_rest + 20`, the run gets **no** estimate and `skipped_reason = 'implausible max HR'`. The verify doc prints the value your data yields |
-| `grade` | `run_samples.altitude_m` and `distance_m` over the window | `(alt_last − alt_first) / (dist_last − dist_first)`, altitude smoothed by a 3-sample moving average first; needs a positive distance ≥ `fitness_min_distance_m` (50 m) and `|grade| ≤ fitness_grade_max` (0.15) |
+| `grade` | `run_samples.altitude_m` and `distance_m` over the window | least-squares slope of altitude on distance over the window, `regr_slope(altitude_m, distance_m)` (see §20.1); needs a positive distance ≥ `fitness_min_distance_m` (50 m) and `|grade| ≤ fitness_grade_max` (0.15) |
 | speed | `run_samples.speed_m_per_s` mean | must be within `fitness_speed_min_m_per_s` (1.5) and `fitness_speed_max_m_per_s` (6.0) m/s |
 | outdoor only | `runs.indoor` | a treadmill's speed comes from the wrist, not from GPS; those runs are recorded with `skipped_reason = 'treadmill'` |
 | warm-up | `fitness_warmup_s` (300) | windows that start before 5 minutes are ignored: heart rate lags the effort |
@@ -999,13 +999,14 @@ the phase as done before the live tests pass against a real database.
 Five things changed while implementing, all of them small and all of them in the
 direction of the approved plan:
 
-1. **The grade's endpoint bias.** The 3-sample centred average pulls both ends half a
-   sample inwards, so a linear ramp is measured over 11 intervals, not 12: the §5
-   window's grade is `(102.875 − 100.125) / 180 = 0.0152778`, not `3/180`. The
-   estimate is therefore **57.4**, not 57.7, and the downhill window is **50.4**, not
-   50.4-was-coincidence: both are pinned in `tests/test_fitness_views.py` with the
-   arithmetic in the assertion. The bias is ~8 % low on a 13-sample window and is
-   deliberately not compensated — it is a constant inside the method's own noise.
+1. **The grade is a least-squares slope** (review, 2026-11-27). The smoothed
+   first-minus-last first implemented here read a straight 1.67 % ramp as 1.53 %
+   (the smoothed ends were averaged with a neighbour, the distances were not) and
+   that 8 % bias was accepted as a "constant". It is now
+   `regr_slope(altitude_m, distance_m)` over the window: signed, exact on a straight
+   ramp, every sample weighs in, so one GPS altitude step cannot make a cliff. §5's
+   window is again 0.25 m / 15 m = 0.016667 → **57.7**, the downhill one **50.1**,
+   and the oracle computes the same slope independently (`ls_slope`).
 2. **The weekly's title and the number check.** The model is given the *body*, so the
    guard compares its reply against the body alone (`Message(title=VERDICT_WORD,
    lines=template.lines)`). Comparing against the title as well would demand the week

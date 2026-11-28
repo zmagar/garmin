@@ -128,7 +128,8 @@ class WeeklyFactsLiveTests(LiveDatabaseCase):
         self.assertIsNone(week.split)
         message = render(week)
         self.assertEqual(message.lines[0], "No runs this week.")
-        self.assertTrue(message.lines[2].startswith("Load not rated"))
+        # no runs: the outdoor/treadmill line is omitted, so Load is the second line
+        self.assertTrue(message.lines[1].startswith("Load not rated"))
 
 
 @live_test

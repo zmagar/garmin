@@ -109,7 +109,7 @@ with cfg as (
            analysis_cfg('fitness_hrr_max') as hrr_max
 ),
 s as (
-    select r.activity_id, r.indoor, r.local_date,
+    select r.activity_id, r.indoor, r.start_time_local::date as local_date,   -- runs has no local_date
            floor(sm.t_s / 60)::int as window_no, sm.t_s, sm.hr_bpm,
            sm.speed_m_per_s, sm.distance_m, sm.altitude_m
       from runs r
@@ -123,8 +123,7 @@ w as (
            stddev_samp(speed_m_per_s) as speed_sd,
            max(hr_bpm) - min(hr_bpm) as hr_span,
            max(distance_m) - min(distance_m) as distance_m,
-           (array_agg(altitude_m order by t_s))[1] as alt_first,
-           (array_agg(altitude_m order by t_s desc))[1] as alt_last,
+           regr_slope(altitude_m, distance_m) as grade,       -- same grade as the view
            bool_or(indoor) as indoor
       from s group by activity_id, window_no
 )
@@ -146,18 +145,18 @@ select count(*) as all_windows,
                           and alt_samples = samples and hr_samples = samples
                           and distance_m >= (select min_distance_m from cfg)
                           and speed_m_min / 60 between (select speed_min from cfg) and (select speed_max from cfg)
-                          and (alt_last - alt_first) / nullif(distance_m, 0) between (select grade_min from cfg) and (select grade_max from cfg)) as after_grade,
+                          and grade between (select grade_min from cfg) and (select grade_max from cfg)) as after_grade,
        count(*) filter (where not indoor and t_first >= (select warmup_s from cfg)
                           and alt_samples = samples and hr_samples = samples
                           and distance_m >= (select min_distance_m from cfg)
                           and speed_m_min / 60 between (select speed_min from cfg) and (select speed_max from cfg)
-                          and (alt_last - alt_first) / nullif(distance_m, 0) between (select grade_min from cfg) and (select grade_max from cfg)
+                          and grade between (select grade_min from cfg) and (select grade_max from cfg)
                           and speed_sd / nullif(speed_m_min / 60, 0) <= (select cv_max from cfg)) as after_speed_cv,
        count(*) filter (where not indoor and t_first >= (select warmup_s from cfg)
                           and alt_samples = samples and hr_samples = samples
                           and distance_m >= (select min_distance_m from cfg)
                           and speed_m_min / 60 between (select speed_min from cfg) and (select speed_max from cfg)
-                          and (alt_last - alt_first) / nullif(distance_m, 0) between (select grade_min from cfg) and (select grade_max from cfg)
+                          and grade between (select grade_min from cfg) and (select grade_max from cfg)
                           and speed_sd / nullif(speed_m_min / 60, 0) <= (select cv_max from cfg)
                           and hr_span <= (select hr_range_max from cfg)) as after_hr_range
   from w;"

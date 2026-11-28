@@ -59,11 +59,11 @@ def _longest_line(facts: WeeklyFacts) -> str | None:
         return None
     if not facts.longest_km:
         return f"{facts.split}."
-    return _fit([
-        f"{facts.split}; longest {facts.longest_km} km at {facts.longest_pace}/km.",
-        f"{facts.split}; longest {facts.longest_km} km.",
-        f"{facts.split}.",
-    ])
+    forms = []
+    if facts.longest_pace:      # a run without a pace must not print "None/km"
+        forms.append(f"{facts.split}; longest {facts.longest_km} km at {facts.longest_pace}/km.")
+    forms += [f"{facts.split}; longest {facts.longest_km} km.", f"{facts.split}."]
+    return _fit(forms)
 
 
 def _load_line(facts: WeeklyFacts) -> str:

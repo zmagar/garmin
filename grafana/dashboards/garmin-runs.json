@@ -486,7 +486,7 @@
           "format": "time_series",
           "rawQuery": true,
           "editorMode": "code",
-          "rawSql": "select (f.local_date::timestamp at time zone analysis_tz()) as time,\n       f.vo2max_est                                        as \"per run (est.)\"\nfrom fitness_estimate f\nwhere (f.local_date::timestamp at time zone analysis_tz()) between $__timeFrom() and $__timeTo()\n  and f.vo2max_est is not null\nunion all\nselect (t.date::timestamp at time zone analysis_tz()) as time,\n       t.trend_vo2max_est                             as \"28-day median (est.)\"\nfrom fitness_trend t\nwhere (t.date::timestamp at time zone analysis_tz()) between $__timeFrom() and $__timeTo()\n  and t.trend_vo2max_est is not null\norder by 1"
+          "rawSql": "-- long format (time, metric, value): Grafana splits series by the metric column;\n-- a union of two differently named value columns would be ONE series named after the first\nselect (f.local_date::timestamp at time zone analysis_tz()) as time,\n       'per run (est.)'                                    as metric,\n       f.vo2max_est                                        as value\nfrom fitness_estimate f\nwhere (f.local_date::timestamp at time zone analysis_tz()) between $__timeFrom() and $__timeTo()\n  and f.vo2max_est is not null\nunion all\nselect (t.date::timestamp at time zone analysis_tz()) as time,\n       '28-day median (est.)'                         as metric,\n       t.trend_vo2max_est                             as value\nfrom fitness_trend t\nwhere (t.date::timestamp at time zone analysis_tz()) between $__timeFrom() and $__timeTo()\n  and t.trend_vo2max_est is not null\norder by 1\n"
         }
       ],
       "fieldConfig": {

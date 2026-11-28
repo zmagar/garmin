@@ -248,14 +248,16 @@ tests:
   - interval: 1m
     input_series:
       # Never sent: the series is 0, which is before this week's window opened.
+      # (The window must open after epoch 0 for that to be "before": 0 < 0 is
+      # false, and a real window start is a large epoch anyway.)
       - series: 'garmin_weekly_window_start_timestamp_seconds'
-        values: '0x2000'
+        values: '3600x2000'
       - series: 'garmin_weekly_deadline_timestamp_seconds'
-        values: '11700x2000'
+        values: '15300x2000'
       - series: 'garmin_last_weekly_timestamp_seconds'
         values: '0x2000'
     alert_rule_test:
-      - eval_time: 12600s
+      - eval_time: 16200s
         alertname: GarminWeeklyMissed
         exp_alerts:
           - exp_labels:

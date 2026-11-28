@@ -92,6 +92,9 @@ class PanelSqlTests(ViewsCase):
     # -- the fixture ------------------------------------------------------
 
     def seed(self) -> None:
+        # five runs are too few to derive a max HR (fitness_hr_max_min_runs = 20):
+        # pin it, so the fitness panel has estimates to draw
+        self.set_config(fitness_hr_max_bpm=185)
         today = date.today()
         for offset in range(21, 0, -1):
             day = today - timedelta(days=offset)
@@ -126,14 +129,16 @@ class PanelSqlTests(ViewsCase):
         """5-second samples with an altitude, which ``ViewsCase.add_samples`` omits."""
         rows = []
         half = duration_s / 2
+        distance = 0.0
         for t_s in range(0, duration_s + 1, 5):
             speed, hr = first if t_s <= half else second
-            rows.append((activity_id, t_s, hr, speed,
+            rows.append((activity_id, t_s, hr, speed, distance,
                          altitude_m + t_s * 0.01, "test"))
+            distance += speed * 5      # the fitness estimate needs distance for its grade
         with self.conn.cursor() as cur:
             with cur.copy(
                 "copy run_samples (activity_id, t_s, hr_bpm, speed_m_per_s, "
-                "altitude_m, source_file) from stdin"
+                "distance_m, altitude_m, source_file) from stdin"
             ) as copy:
                 for row in rows:
                     copy.write_row(row)

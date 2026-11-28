@@ -40,15 +40,13 @@ def ramp(start: float, step: float, count: int = 13) -> list[float]:
     return [start + step * index for index in range(count)]
 
 
-def smoothed_ends(values: list[float]) -> tuple[float, float]:
-    """The centred 3-sample moving average's first and last value."""
-    smoothed = []
-    for index in range(len(values)):
-        low = max(0, index - 1)
-        high = min(len(values) - 1, index + 1)
-        window = values[low : high + 1]
-        smoothed.append(sum(window) / len(window))
-    return smoothed[0], smoothed[-1]
+def ls_slope(xs: list[float], ys: list[float]) -> float:
+    """Ordinary least-squares slope of ys on xs, written out (what regr_slope does)."""
+    n = len(xs)
+    mean_x, mean_y = sum(xs) / n, sum(ys) / n
+    sxy = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys))
+    sxx = sum((x - mean_x) ** 2 for x in xs)
+    return sxy / sxx
 
 
 def expected_estimate(*, speed_mps: float, grade: float, hr: float, hr_rest: float,
@@ -67,13 +65,14 @@ class FitnessCase(LiveDatabaseCase):
     def add_wellness(self, day: date, resting_hr: int) -> None:
         self.conn.execute(
             "insert into wellness_daily (date, resting_hr_bpm, source_file) "
-            "values (%s, %s, 'test')",
+            "values (%s, %s, 'test') on conflict (date) do nothing",   # runs on adjacent days share nights
             (day, resting_hr),
         )
         self.conn.commit()
 
     def add_resting_week(self, run_day: date, values=(48, 52, 50, 51, 49, 50, 47)):
-        for offset, value in enumerate(values, start=7):
+        # the 7 days BEFORE the run (offsets 1..7); start=7 put them outside the window
+        for offset, value in enumerate(values, start=1):
             self.add_wellness(run_day - timedelta(days=offset), value)
 
     def add_run(self, activity_id: int, day: date, *, indoor: bool = False,
@@ -99,7 +98,7 @@ class FitnessCase(LiveDatabaseCase):
 
     def add_window(self, activity_id: int, *, start_s: int = 300, speed: float = 3.0,
                    hr: float = 150.0, altitude_step: float = 0.25,
-                   samples: int = 13, step_s: int = STEP_S,
+                   samples: int = 12, step_s: int = STEP_S,   # 0..55 s: 13 spilled into the next window
                    hr_spread: float = 0.0) -> None:
         """One 60-second window: ``samples`` points, altitude on a linear ramp."""
         rows = []
@@ -108,7 +107,8 @@ class FitnessCase(LiveDatabaseCase):
         for index in range(samples):
             t_s = start_s + index * step_s
             this_hr = hr + (hr_spread if index % 2 else 0.0)
-            rows.append((activity_id, t_s, this_hr, speed, distance, altitude, "test"))
+            # run_samples.hr_bpm is smallint: COPY rejects "150.0"
+            rows.append((activity_id, t_s, round(this_hr), speed, distance, altitude, "test"))
             distance += speed * step_s
             altitude += altitude_step
         with self.conn.cursor() as cur:
@@ -155,6 +155,7 @@ class FormulaTests(FitnessCase):
 
     def setUp(self) -> None:
         super().setUp()
+        self.set_config(fitness_min_windows=1)    # one window per run here; 4-vs-5 sets 5
         self.add_resting_week(self.RUN_DAY)      # median 50
         self.add_hr_history()
 
@@ -164,15 +165,15 @@ class FormulaTests(FitnessCase):
         self.refresh()
         row = self.estimate(1)
 
-        # The centred 3-sample average pulls the endpoints half a sample inwards, so
-        # a +0.25 m/sample ramp is measured over 11 intervals, not 12:
-        #   (102.875 - 100.125) / 180 = +0.0152778
+        # Samples every 5 s at 3.0 m/s are 15 m apart and climb 0.25 m each, so the
+        # least-squares grade is exactly 0.25 / 15 = +0.0166667 (a straight ramp
+        # must read as its true slope -- the plan's §5 number, restored).
         # speed 3.0 m/s -> 180 m/min; HR 150, rest 50, max 190 -> %HRR 0.7142857
-        #   VO2   = 0.2*180 + 0.9*180*0.0152778 + 3.5 = 41.975
-        #   est   = (41.975 - 3.5) / 0.7142857 + 3.5 = 57.36 -> 57.4
+        #   VO2   = 0.2*180 + 0.9*180*0.0166667 + 3.5 = 42.2
+        #   est   = (42.2 - 3.5) / 0.7142857 + 3.5 = 57.68 -> 57.7
         self.assertEqual(self.windows(1), 1)
-        self.assertAlmostEqual(row["vo2max_est"], 57.4, places=1)
-        self.assertAlmostEqual(row["grade_avg"], 0.015, places=3)
+        self.assertAlmostEqual(row["vo2max_est"], 57.7, places=1)
+        self.assertAlmostEqual(row["grade_avg"], 0.017, places=3)
         self.assertGreater(row["grade_avg"], 0)       # uphill is positive
         self.assertEqual(row["hr_max_bpm"], 190)
         self.assertEqual(row["hr_rest_bpm"], 50)
@@ -180,28 +181,32 @@ class FormulaTests(FitnessCase):
 
     def test_a_downhill_window_is_negative(self):
         self.add_run(2, self.RUN_DAY, max_hr=150)
-        self.add_window(2, altitude_step=-0.25)        # -0.0152778 grade
+        self.add_window(2, altitude_step=-0.25)        # -0.0166667 grade
         self.refresh()
         row = self.estimate(2)
-        #   VO2 = 36 - 2.475 + 3.5 = 37.025 -> est = (37.025 - 3.5)/0.7142857 + 3.5
-        self.assertAlmostEqual(row["grade_avg"], -0.015, places=3)
+        #   VO2 = 36 - 2.7 + 3.5 = 36.8 -> est = (36.8 - 3.5)/0.7142857 + 3.5 = 50.12
+        self.assertAlmostEqual(row["grade_avg"], -0.017, places=3)
         self.assertLess(row["grade_avg"], 0)
-        self.assertAlmostEqual(row["vo2max_est"], 50.4, places=1)
+        self.assertAlmostEqual(row["vo2max_est"], 50.1, places=1)
 
-    def test_the_smoothed_ends_are_what_the_grade_uses(self):
-        values = ramp(100.0, 0.25)
-        first, last = smoothed_ends(values)
-        self.assertAlmostEqual(first, 100.125)
-        self.assertAlmostEqual(last, 102.875)
-        self.assertAlmostEqual((last - first) / 180.0, 0.01527778, places=7)
+    def test_a_straight_ramp_reads_its_true_grade(self):
+        distances = [15.0 * i for i in range(12)]
+        self.assertAlmostEqual(ls_slope(distances, ramp(100.0, 0.25, 12)), 0.25 / 15, places=12)
+        self.assertAlmostEqual(ls_slope(distances, ramp(100.0, -0.25, 12)), -0.25 / 15, places=12)
+
+    def test_one_gps_altitude_step_does_not_make_a_cliff(self):
+        distances = [15.0 * i for i in range(12)]
+        flat_with_a_jump = [100.0] * 11 + [103.0]      # last sample jumps 3 m
+        first_minus_last = (flat_with_a_jump[-1] - flat_with_a_jump[0]) / distances[-1]
+        self.assertAlmostEqual(first_minus_last, 0.0182, places=4)   # a 1.8 % "hill"
+        self.assertLess(abs(ls_slope(distances, flat_with_a_jump)), 0.008)
 
     def test_the_estimate_matches_the_formula_written_out(self):
         self.add_run(3, self.RUN_DAY, max_hr=150)
         self.add_window(3, altitude_step=0.10)
         self.refresh()
         row = self.estimate(3)
-        first, last = smoothed_ends(ramp(100.0, 0.10))
-        grade = (last - first) / 180.0
+        grade = 0.10 / 15.0          # 0.10 m per 15 m sample spacing, exact
         expected = expected_estimate(
             speed_mps=3.0, grade=grade, hr=150, hr_rest=50, hr_max=190
         )
@@ -215,6 +220,7 @@ class FilterTests(FitnessCase):
 
     def setUp(self) -> None:
         super().setUp()
+        self.set_config(fitness_min_windows=1)    # one window per run here; 4-vs-5 sets 5
         self.add_resting_week(self.RUN_DAY)
         self.add_hr_history()
 
@@ -254,16 +260,16 @@ class FilterTests(FitnessCase):
         self.assertIsNone(self.window(speed=6.1)["vo2max_est"])
 
     def test_the_grade_floor(self):
-        # fitness_grade_min = -0.02: -0.0153 is in, a steeper drop is out.
-        self.assertEqual(self.window(altitude_step=-0.25)["valid_windows"], 1)
+        # fitness_grade_min = -0.02: -0.0167 is in, a steeper drop is out.
+        self.assertEqual(self.window(altitude_step=-0.25)["valid_windows"], 1)   # -0.25/15
         self.fresh()
-        steep = self.window(altitude_step=-0.40)      # 11 * -0.40 / 180 = -0.0244
+        steep = self.window(altitude_step=-0.40)      # -0.40/15 = -0.0267
         self.assertIsNone(steep["vo2max_est"])
 
     def test_the_grade_ceiling(self):
-        self.assertEqual(self.window(altitude_step=2.4)["valid_windows"], 1)  # 0.1467
+        self.assertEqual(self.window(altitude_step=2.2)["valid_windows"], 1)  # 2.2/15 = 0.1467
         self.fresh()
-        self.assertIsNone(self.window(altitude_step=2.6)["vo2max_est"])       # 0.1589
+        self.assertIsNone(self.window(altitude_step=2.4)["vo2max_est"])       # 2.4/15 = 0.16
 
     def test_an_unsteady_heart_rate_is_rejected(self):
         self.assertEqual(self.window(hr_spread=6.0)["valid_windows"], 1)   # range 6
@@ -288,6 +294,7 @@ class FilterTests(FitnessCase):
         self.assertEqual(row["skipped_reason"], "treadmill")
 
     def test_a_run_with_four_windows_is_not_enough(self):
+        self.set_config(fitness_min_windows=5)
         self.add_run(11, self.RUN_DAY, max_hr=150)
         for index in range(4):
             self.add_window(11, start_s=300 + index * 60)
@@ -298,14 +305,14 @@ class FilterTests(FitnessCase):
         self.assertEqual(row["skipped_reason"], "not enough steady windows")
 
     def test_five_windows_are_enough_and_the_median_is_taken(self):
+        self.set_config(fitness_min_windows=5)
         self.add_run(12, self.RUN_DAY, max_hr=150)
         for index, step in enumerate((0.25, 0.10, 0.0, -0.10, -0.25)):
             self.add_window(12, start_s=300 + index * 60, altitude_step=step)
         self.refresh()
         row = self.estimate(12)
         self.assertEqual(row["valid_windows"], 5)
-        grades = [(smoothed_ends(ramp(100.0, s))[1] - smoothed_ends(ramp(100.0, s))[0]) / 180.0
-                  for s in (0.25, 0.10, 0.0, -0.10, -0.25)]
+        grades = [s / 15.0 for s in (0.25, 0.10, 0.0, -0.10, -0.25)]
         estimates = sorted(
             expected_estimate(speed_mps=3.0, grade=g, hr=150, hr_rest=50, hr_max=190)
             for g in grades
@@ -320,6 +327,7 @@ class MaxHeartRateTests(FitnessCase):
 
     def setUp(self) -> None:
         super().setUp()
+        self.set_config(fitness_min_windows=1)    # one window per run here; 4-vs-5 sets 5
         self.add_resting_week(self.RUN_DAY)
 
     def fresh(self) -> None:
@@ -360,7 +368,7 @@ class MaxHeartRateTests(FitnessCase):
         row = self.estimate(1)
         self.assertEqual(row["hr_max_bpm"], 180)
         expected = expected_estimate(
-            speed_mps=3.0, grade=0.01527778, hr=150, hr_rest=50, hr_max=180
+            speed_mps=3.0, grade=0.25 / 15, hr=150, hr_rest=50, hr_max=180
         )
         self.assertAlmostEqual(row["vo2max_est"], expected, places=1)
 
@@ -381,6 +389,7 @@ class TrendTests(FitnessCase):
 
     def setUp(self) -> None:
         super().setUp()
+        self.set_config(fitness_min_windows=1)    # one window per run here; 4-vs-5 sets 5
         self.today = (self.scalar("select (now() at time zone analysis_tz())::date"))
 
     def add_estimate(self, activity_id: int, day: date) -> None:
@@ -407,6 +416,7 @@ class TrendTests(FitnessCase):
         self.assertAlmostEqual(row["trend_vo2max_est"], row["median_vo2max_est"], places=1)
 
     def test_the_trend_reaches_today(self):
+        self.add_hr_history(count=20, top=190, spike=None, day=date(2026, 1, 1))  # else no max HR, no estimate
         self.add_estimate(30, self.today)
         self.refresh()
         row = self.rows("select * from fitness_trend where date = %s", (self.today,))
@@ -457,9 +467,10 @@ class OracleTests(FitnessCase):
         resting = {}
         for row in self.rows("select date, resting_hr_bpm from wellness_daily"):
             resting[row["date"]] = int(row["resting_hr_bpm"])
+        # independent of the view: straight from runs (the rows above never had it)
         maxima = sorted(
-            (int(r["garmin_max_hr_bpm"]) for r in rows
-             if r["garmin_max_hr_bpm"] is not None),
+            (int(r["max_hr_bpm"]) for r in self.rows(
+                "select max_hr_bpm from runs where max_hr_bpm is not null")),
             reverse=True,
         )
         hr_max = maxima[1] if len(maxima) >= 20 else None
@@ -510,8 +521,7 @@ class OracleTests(FitnessCase):
                 if max(hrs) - min(hrs) > 8:
                     continue
                 altitudes = [point["altitude_m"] for point in points]
-                first, last = smoothed_ends(altitudes)
-                grade = (last - first) / distance
+                grade = ls_slope([point["distance_m"] for point in points], altitudes)
                 if not -0.02 <= grade <= 0.15:
                     continue
                 mean_hr = sum(hrs) / len(hrs)

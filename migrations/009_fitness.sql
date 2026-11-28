@@ -107,7 +107,7 @@ per_run as (
                nullif(c.hr_max_override, 0),
                case when h.runs_with_max_hr >= c.hr_max_min_runs then h.hr_max_bpm end
            )                                                     as hr_max_bpm
-      from runs r
+      from (select runs.*, runs.start_time_local::date as local_date from runs) r  -- runs has no local_date column
      cross join cfg c
      cross join hr_max_history h
      cross join lateral (
@@ -129,25 +129,12 @@ samples as (
       join per_run p using (activity_id)
      where p.indoor is not true
 ),
--- Altitude smoothed with a centred 3-sample moving average BEFORE it is
--- differenced: GPS altitude is a staircase, and a raw first-minus-last turns one
--- bad sample into a cliff.
-smoothed as (
-    select activity_id, window_no, t_s, hr_bpm, speed_m_per_s, distance_m, altitude_m,
-           avg(altitude_m) over (
-               partition by activity_id, window_no
-               order by t_s
-               rows between 1 preceding and 1 following
-           ) as altitude_smoothed_m
-      from samples
-),
 window_stats as (
     select activity_id, window_no,
            min(t_s)                                        as t_first,
            max(t_s) - min(t_s)                             as span_s,
            count(*)                                        as samples,
            count(altitude_m)                               as altitude_samples,
-           count(altitude_smoothed_m)                      as smoothed_samples,
            count(hr_bpm)                                   as hr_samples,
            count(speed_m_per_s)                            as speed_samples,
            avg(hr_bpm)                                     as hr_bpm,
@@ -155,11 +142,12 @@ window_stats as (
            stddev_samp(speed_m_per_s)                      as speed_sd,
            max(hr_bpm) - min(hr_bpm)                       as hr_span,
            max(distance_m) - min(distance_m)               as distance_m,
-           -- first and last of the SMOOTHED series, in time order: the grade is
-           -- signed (uphill positive, downhill negative), never a range.
-           (array_agg(altitude_smoothed_m order by t_s))[1]         as altitude_first_m,
-           (array_agg(altitude_smoothed_m order by t_s desc))[1]    as altitude_last_m
-      from smoothed
+           -- Grade = least-squares slope of altitude over distance (m/m): signed
+           -- (downhill negative), exact on a straight ramp, and every sample
+           -- weighs in, so one GPS altitude step cannot make a cliff. Replaces a
+           -- smoothed first-minus-last that read a 1.67 % ramp as 1.53 %.
+           regr_slope(altitude_m, distance_m)              as grade
+      from samples
      group by activity_id, window_no
 ),
 windows_ok as (
@@ -169,23 +157,24 @@ windows_ok as (
            p.hrr_min, p.hrr_max, p.min_windows,
            case when p.hr_max_bpm > p.hr_rest_bpm
                 then (w.hr_bpm - p.hr_rest_bpm) / (p.hr_max_bpm - p.hr_rest_bpm)
-           end                                             as hrr,
-           -- signed: (smoothed last - smoothed first) / distance
-           (w.altitude_last_m - w.altitude_first_m) / nullif(w.distance_m, 0) as grade
-      from window_stats w
+           end                                             as hrr
+      from window_stats w                          -- w.* already carries grade
       join per_run p using (activity_id)
-     where w.t_first >= p.warmup_s
+     -- A run that fails the per-run gates gets NO estimate (it used to be estimated
+     -- and labelled 'no resting heart rate' at the same time).
+     where p.rest_days >= p.rest_days_min
+       and p.hr_max_bpm between p.hr_max_min and p.hr_max_max
+       and p.hr_max_bpm >= p.hr_rest_bpm + 20
+       and w.t_first >= p.warmup_s
        and w.span_s >= p.min_span_s
        and w.samples >= p.min_samples
        and w.altitude_samples = w.samples           -- a grade needs altitude everywhere
-       and w.smoothed_samples = w.samples
        and w.hr_samples = w.samples                 -- and an intensity needs a pulse
        and w.speed_samples = w.samples
        and w.distance_m >= p.min_distance_m
        and w.speed_m_min / 60 between p.speed_min and p.speed_max
-       -- nullif: a window whose distance is zero is dropped, not a division by zero
-       and (w.altitude_last_m - w.altitude_first_m) / nullif(w.distance_m, 0)
-               between p.grade_min and p.grade_max
+       -- regr_slope is NULL when distance does not change: such a window is dropped
+       and w.grade between p.grade_min and p.grade_max
        and w.speed_sd / nullif(w.speed_m_min / 60, 0) <= p.speed_cv_max
        and w.hr_span <= p.hr_range_max
 ),
@@ -226,7 +215,10 @@ select r.activity_id,
        e.valid_windows,
        -- round() has no (double precision, int) overload: cast first, or the
        -- whole view fails to plan.
-       round(e.vo2max_est, 1)                                 as vo2max_est,
+       -- no number from fewer than fitness_min_windows windows (it used to print
+       -- one next to 'not enough steady windows')
+       case when e.valid_windows >= e.min_windows
+            then round(e.vo2max_est, 1) end                   as vo2max_est,
        round(e.vo2_avg_ml_kg_min::numeric, 1)                 as vo2_avg_ml_kg_min,
        round(e.hr_avg_bpm::numeric, 0)                        as hr_avg_bpm,
        round(e.speed_avg_m_min::numeric, 1)                   as speed_avg_m_min,
@@ -247,7 +239,7 @@ select r.activity_id,
            when e.valid_windows < e.min_windows
                then 'not enough steady windows'
        end                                                    as skipped_reason
-  from runs r
+  from (select runs.*, runs.start_time_local::date as local_date from runs) r  -- runs has no local_date column
   join per_run p using (activity_id)
   left join per_run_estimate e using (activity_id)
  where r.start_time_local is not null;

@@ -278,7 +278,7 @@ Later: put Grafana behind Authentik OIDC (already on the rollout list).
 
 **A — the estimate.** Garmin's VO₂ max is not in the API, so `migrations/009_fitness.sql`
 derives one per run from three published pieces: the ACSM running equation
-(`VO₂ = 0.2·v + 0.9·v·grade + 3.5`, v in m/min, signed grade from smoothed altitude),
+(`VO₂ = 0.2·v + 0.9·v·grade + 3.5`, v in m/min, signed grade = least-squares slope of altitude on distance),
 Karvonen's `%HRR`, and Swain's `%HRR ≈ %VO₂R` inverted as `VO₂max = (VO₂ − 3.5)/%HRR +
 3.5`. Only steady 60-second windows of **outdoor** runs count (warm-up skipped, ≥10
 samples spanning ≥50 s, 2.2–6.0 m/s, |grade| ≤ 0.15 and ≥ −0.02, speed CV ≤ 0.05, HR
