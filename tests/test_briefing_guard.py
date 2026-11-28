@@ -13,7 +13,8 @@ import unittest
 from datetime import date
 
 from collector.briefing.facts import Facts, RunFacts
-from collector.briefing.guard import Verdict, canonical_numbers, check
+from collector.briefing.message import Message
+from collector.briefing.guard import WEEKLY_VERDICT, Verdict, canonical_numbers, check
 from collector.briefing.message import render
 
 DATE = date(2026, 11, 26)
@@ -130,6 +131,24 @@ class PassTests(unittest.TestCase):
         verdict = check(f"Caution\n{BODY}", template=TEMPLATE, light="yellow")
         self.assertEqual(verdict.body, BODY)
         self.assertNotIn("Caution", verdict.body)
+
+
+class RepeatedNumberTests(unittest.TestCase):
+    """A number the template repeats only has to survive once."""
+
+    def test_saying_a_repeated_number_once_passes(self):
+        # .227 weekly dry run, 2026-11-27: the template said 5.5 three times
+        # (total, outdoor, longest) and the model, naturally, once.
+        template = Message("Week", ("1 run, 5.5 km.", "5.5 km outdoor; longest 5.5 km at 6:42/km."))
+        verdict = check("Week\n1 run of 5.5 km outdoor this week, at 6:42/km.",
+                        template=template, verdict=WEEKLY_VERDICT, max_lines=5)
+        self.assertTrue(verdict.ok, f"{verdict.reason}:{verdict.detail}")
+
+    def test_dropping_it_entirely_still_fails(self):
+        template = Message("Week", ("1 run, 5.5 km.", "longest 5.5 km at 6:42/km."))
+        verdict = check("Week\n1 run this week, at 6:42/km.", template=template,
+                        verdict=WEEKLY_VERDICT, max_lines=5)
+        self.assertEqual((verdict.reason, verdict.detail), ("number", "missing:5.5"))
 
 
 class FailTests(unittest.TestCase):

@@ -89,7 +89,15 @@ class RunsLineTests(unittest.TestCase):
 
     def test_all_treadmill(self):
         week = facts(distance_km=5.0, outdoor_km=0, treadmill_km=5.0, longest_km=5.0)
-        self.assertIn("0.0 km outdoor, 5.0 km treadmill", render(week).lines[1])
+        line = render(week).lines[1]
+        self.assertIn("5.0 km treadmill", line)
+        self.assertNotIn("outdoor", line)          # no "0.0 km outdoor" half
+
+    def test_one_run_is_singular(self):
+        # the .227 dry run on 2026-11-27 printed "1 runs"
+        week = facts(runs=1, distance_km=5.5, outdoor_km=5.5, treadmill_km=0, longest_km=5.5)
+        self.assertTrue(render(week).lines[0].startswith("1 run, 5.5 km"))
+        self.assertNotIn("treadmill", render(week).lines[1])
 
     def test_no_longest_run_drops_the_clause(self):
         week = facts(longest_km=None, longest_pace_s_per_km=None)

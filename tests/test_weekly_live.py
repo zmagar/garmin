@@ -94,6 +94,19 @@ class WeeklyFactsLiveTests(LiveDatabaseCase):
     def facts(self):
         return facts_module.gather(self.conn, self.week_start)
 
+    def test_a_week_in_progress_reads_point_facts_as_of_today(self):
+        # .227 dry run on Friday 2026-11-27: load/HRV were read at the coming
+        # Sunday, which has no rows yet, so the message said "no data".
+        week_start = self.today - timedelta(days=self.today.isoweekday() - 1)
+        start = self.today - timedelta(days=41)
+        day = start
+        while day <= self.today:
+            self.add_hrv(day, 41 + (day.toordinal() % 5))
+            day += timedelta(days=1)
+        self.conn.commit()
+        week = facts_module.gather(self.conn, week_start)
+        self.assertIsNotNone(week.hrv_ms, "HRV must be read at today, not at Sunday")
+
     def test_the_week_is_summarised_from_the_views(self):
         self.fill()
         week = self.facts()

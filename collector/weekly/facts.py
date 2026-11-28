@@ -40,12 +40,24 @@ __all__ = [
 ]
 
 
+def _split(outdoor: str, treadmill: str) -> str:
+    """'5.5 km outdoor' / '2.0 km treadmill' / both -- never a '0.0 km' half."""
+    parts = [f"{km} km {kind}" for km, kind in ((outdoor, "outdoor"), (treadmill, "treadmill"))
+             if km not in ("0", "0.0")]
+    return ", ".join(parts) or "0.0 km"
+
+
 #: One row, always: every optional part is a ``left join lateral ... on true``, so a
 #: week with no runs still produces a row full of NULLs rather than no row at all.
 FACTS_SQL = """
 with bounds as (
     select %(week_start)s::date     as week_start,
-           %(week_start)s::date + 6 as week_end
+           %(week_start)s::date + 6 as week_end,
+           -- point-in-time facts (load, HRV, consistency, fitness) are read at the
+           -- week's end OR today, whichever is earlier: a week still in progress
+           -- (a dry run on Friday) has no rows for its Sunday yet
+           least(%(week_start)s::date + 6,
+                 (now() at time zone analysis_tz())::date) as as_of
 )
 select b.week_start,
        b.week_end,
@@ -85,8 +97,8 @@ select b.week_start,
        order by ro.distance_km desc nulls last
        limit 1
   ) longest on true
-  left join training_load   t  on t.date  = b.week_end
-  left join readiness_daily rd on rd.date = b.week_end
+  left join training_load   t  on t.date  = b.as_of
+  left join readiness_daily rd on rd.date = b.as_of
   left join lateral (
       select count(*) filter (where s.total_s is not null) as nights,
              avg(s.total_s) / 3600.0                       as avg_hours,
@@ -94,7 +106,7 @@ select b.week_start,
         from sleep_vs_baseline s
        where s.date between b.week_start and b.week_end
   ) sl on true
-  left join sleep_consistency c on c.date = b.week_end
+  left join sleep_consistency c on c.date = b.as_of
   left join lateral (
       select x.week_mean_ms,
              (select y.week_mean_ms
@@ -106,15 +118,15 @@ select b.week_start,
                  as high_ms,
              x.band
         from hrv_vs_baseline x
-       where x.date = b.week_end
+       where x.date = b.as_of
   ) h on true
   left join lateral (
       select y.trend_vo2max_est,
              (select z.trend_vo2max_est
                 from fitness_trend z
-               where z.date = b.week_end - 28)                     as four_weeks_ago
+               where z.date = b.as_of - 28)                     as four_weeks_ago
         from fitness_trend y
-       where y.date = b.week_end
+       where y.date = b.as_of
   ) f on true
 """
 
@@ -247,7 +259,7 @@ class WeeklyFacts:
             runs=run_count,
             distance_km=_one_place(data["distance_km"]) or "0",
             vs_average=_vs_average(data["distance_km"], data["previous_4w_avg_km"]),
-            split=f"{outdoor} km outdoor, {treadmill} km treadmill" if run_count else None,
+            split=_split(outdoor, treadmill) if run_count else None,
             longest_km=_one_place(data["longest_km"]),
             longest_pace=fmt_pace(data["longest_pace_s_per_km"]),
             load_state=_load_state(

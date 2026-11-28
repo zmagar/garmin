@@ -48,7 +48,7 @@ def _title(facts: WeeklyFacts) -> str:
 def _runs_line(facts: WeeklyFacts) -> str:
     if not facts.runs:
         return "No runs this week."
-    base = f"{facts.runs} runs, {facts.distance_km} km"
+    base = f"{facts.runs} run{'' if facts.runs == 1 else 's'}, {facts.distance_km} km"
     if facts.vs_average:
         return f"{base} ({facts.vs_average})."
     return f"{base}."

@@ -205,8 +205,11 @@ def check(
     for number in got:
         if number not in allowed:
             return Verdict(False, "number", f"extra:{number}")
-    for number, count in allowed.items():
-        if got[number] < count:
+    # Every number must survive at least ONCE. Not as often as the template
+    # printed it: "5.5 km ... outdoor 5.5 km ... longest 5.5 km" said once in a
+    # natural sentence is not a dropped fact (the .227 weekly dry run, 2026-11-27).
+    for number in allowed:
+        if got[number] < 1:
             return Verdict(False, "number", f"missing:{number}")
 
     return Verdict(True, body="\n".join(body))
