@@ -193,26 +193,45 @@ class RefreshViewsTests(unittest.TestCase):
             self.addCleanup(patcher.stop)
 
     def test_the_targets_are_declared(self):
-        self.assertEqual(db.REFRESH_TARGETS, {"run_hr_drift": ("runs", "run_samples")})
+        self.assertEqual(
+            db.REFRESH_TARGETS,
+            {
+                "run_hr_drift": ("runs", "run_samples"),
+                # The fitness estimate aggregates samples and reads resting HR, so
+                # a corrected resting rate has to re-derive the runs it covers.
+                "fitness_estimate": ("runs", "run_samples", "wellness_daily"),
+            },
+        )
 
     def test_a_sleep_only_change_refreshes_nothing(self):
         self.assertEqual(db.refresh_views(self.SETTINGS, ("sleep_daily", "hrv_daily")), {})
         self.assertEqual(self.conn.statements, [])   # no statement, not even a connection
 
-    def test_a_changed_run_table_refreshes_the_materialized_view(self):
+    def test_a_changed_run_table_refreshes_the_materialized_views(self):
         durations = db.refresh_views(self.SETTINGS, ("runs", "sleep_daily"))
         self.assertIn("run_hr_drift", durations)
+        self.assertIn("fitness_estimate", durations)
         self.assertEqual(
-            self.conn.statements, ["refresh materialized view concurrently run_hr_drift"]
+            self.conn.statements,
+            [
+                "refresh materialized view concurrently run_hr_drift",
+                "refresh materialized view concurrently fitness_estimate",
+            ],
         )
 
     def test_either_run_table_is_enough(self):
         for table in ("runs", "run_samples"):
             self.conn.statements.clear()
             self.assertIn("run_hr_drift", db.refresh_views(self.SETTINGS, (table,)))
+            self.assertIn("fitness_estimate", db.refresh_views(self.SETTINGS, (table,)))
+
+    def test_a_wellness_change_refreshes_only_the_fitness_estimate(self):
+        durations = db.refresh_views(self.SETTINGS, ("wellness_daily",))
+        self.assertEqual(list(durations), ["fitness_estimate"])
 
     def test_force_refreshes_without_a_change_list(self):
         self.assertIn("run_hr_drift", db.refresh_views(self.SETTINGS, force=True))
+        self.assertIn("fitness_estimate", db.refresh_views(self.SETTINGS, force=True))
 
     def test_the_refresh_is_timed_and_logged(self):
         with self.assertLogs("collector.db", level="INFO") as captured:

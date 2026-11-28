@@ -17,6 +17,7 @@ from __future__ import annotations
 import importlib.util
 import unittest
 from datetime import date, datetime, timezone
+from types import SimpleNamespace
 
 from collector import metrics as metrics_module
 from collector.metrics import (
@@ -372,12 +373,77 @@ class BriefingMetricsTests(unittest.TestCase):
             sample_value(text, "garmin_last_briefing_timestamp_seconds"), 0.0
         )
 
+    def test_the_weekly_window_is_published_as_two_epochs(self):
+        self.metrics.set_weekly_window(start_epoch=1795399200.0, deadline_epoch=1795410900.0)
+        text = exposition(self.metrics)
+        self.assertEqual(
+            sample_value(text, "garmin_weekly_window_start_timestamp_seconds"),
+            1795399200.0,
+        )
+        self.assertEqual(
+            sample_value(text, "garmin_weekly_deadline_timestamp_seconds"),
+            1795410900.0,
+        )
+
+    def test_a_weekly_send_records_its_source_and_duration(self):
+        self.metrics.record_weekly_sent("llm", 1795400000.0)
+        self.metrics.count_weekly_fallback("number")
+        self.metrics.record_weekly_llm_duration(1.25)
+        text = exposition(self.metrics)
+        self.assertEqual(
+            sample_value(text, "garmin_last_weekly_timestamp_seconds"), 1795400000.0
+        )
+        self.assertEqual(sample_value(text, "garmin_weekly_llm_duration_seconds"), 1.25)
+        self.assertIn('garmin_weeklies_sent_total{source="llm"} 1.0', text)
+        self.assertIn('garmin_weekly_llm_fallbacks_total{reason="number"} 1.0', text)
+
+    def test_unknown_weekly_labels_are_refused(self):
+        for call in (
+            lambda: self.metrics.record_weekly_sent("carrier-pigeon", 1.0),
+            lambda: self.metrics.count_weekly_fallback("vibes"),
+            lambda: self.metrics.count_weekly_check("waiting"),
+        ):
+            with self.assertRaises(ValueError):
+                call()
+
+    def test_the_weekly_numbers_are_restored_from_its_log(self):
+        restored = SimpleNamespace(
+            sent_by_source={"template": 2, "llm": 1},
+            fallbacks_by_reason={"number": 1, "nonsense": 99},
+            last_sent_at=datetime(2026, 11, 22, 18, 5, tzinfo=timezone.utc),
+            last_llm_ms=1500,
+        )
+        self.metrics.restore_weekly(restored)
+        text = exposition(self.metrics)
+        self.assertIn('garmin_weeklies_sent_total{source="template"} 2.0', text)
+        self.assertIn('garmin_weeklies_sent_total{source="llm"} 1.0', text)
+        self.assertIn('garmin_weekly_llm_fallbacks_total{reason="number"} 1.0', text)
+        self.assertNotIn("nonsense", text)
+        self.assertEqual(
+            sample_value(text, "garmin_last_weekly_timestamp_seconds"),
+            datetime(2026, 11, 22, 18, 5, tzinfo=timezone.utc).timestamp(),
+        )
+        self.assertEqual(sample_value(text, "garmin_weekly_llm_duration_seconds"), 1.5)
+
+    def test_restoring_no_weekly_log_leaves_the_zero(self):
+        self.metrics.restore_weekly(None)
+        self.assertEqual(
+            sample_value(exposition(self.metrics), "garmin_last_weekly_timestamp_seconds"),
+            0.0,
+        )
+
     def test_the_sources_and_reasons_are_the_documented_ones(self):
         self.assertEqual(BRIEFING_SOURCES, ("template", "llm"))
         self.assertEqual(
             BRIEFING_FALLBACK_REASONS,
             ("timeout", "http", "conn", "parse", "empty", "length", "light", "number",
              "refused"),
+        )
+        # The weekly reuses both sets by name, and has no "waiting" state.
+        self.assertEqual(
+            metrics_module.WEEKLY_CHECK_RESULTS,
+            ("sent", "already_sent", "gave_up", "failed", "skipped_busy",
+             "skipped_overrun"),
         )
 
 

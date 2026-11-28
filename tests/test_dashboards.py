@@ -40,6 +40,9 @@ VIEWS = {
     "runs_overview",
     "analysis_config",
     "analysis_config_text",
+    # Phase 7: the fitness estimate (materialized) and its per-day trend.
+    "fitness_estimate",
+    "fitness_trend",
 }
 
 #: Only the run-detail dashboard may read the run base tables

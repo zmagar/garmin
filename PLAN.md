@@ -1,6 +1,6 @@
 # Garmin Runs & Sleep — Build Plan for Coding Agents
 
-**Owner:** Alex · **Host:** `.227` (Debian VM, Docker) · **Status:** v7, 2026-11-26 — Phases 0–5 built and verified live (`.227` + `.244`, alerts reach the iPhone); Phase 6 next
+**Owner:** Alex · **Host:** `.227` (Debian VM, Docker) · **Status:** v8, 2026-11-27 — Phases 0–6 built; Phases 0–5 verified live (`.227` + `.244`, alerts reach the iPhone); Phase 7 built and awaiting verification
 
 ## Goal
 
@@ -271,6 +271,39 @@ only; `ha/garmin_alerts.yaml` is the automation that calls
 
 Later: put Grafana behind Authentik OIDC (already on the rollout list).
 
+## Phase 7 — Fitness estimate and the Sunday weekly summary — built
+
+> Design, every formula and the exact SQL: `docs/PHASE7_PLAN.md` (approved
+> 2026-11-26). Verification, batch by batch: `docs/PHASE7_VERIFY.md`.
+
+**A — the estimate.** Garmin's VO₂ max is not in the API, so `migrations/009_fitness.sql`
+derives one per run from three published pieces: the ACSM running equation
+(`VO₂ = 0.2·v + 0.9·v·grade + 3.5`, v in m/min, signed grade from smoothed altitude),
+Karvonen's `%HRR`, and Swain's `%HRR ≈ %VO₂R` inverted as `VO₂max = (VO₂ − 3.5)/%HRR +
+3.5`. Only steady 60-second windows of **outdoor** runs count (warm-up skipped, ≥10
+samples spanning ≥50 s, 2.2–6.0 m/s, |grade| ≤ 0.15 and ≥ −0.02, speed CV ≤ 0.05, HR
+range ≤ 8 bpm, %HRR 0.55–0.85); a run needs five of them and its value is their median.
+HR_max is `fitness_hr_max_bpm` or the **second-highest** `runs.max_hr_bpm` over the whole
+history (one spike cannot move it), with a 150–210 plausibility gate. It is an
+**estimate** in every column comment, in the panel title and in the message.
+`fitness_estimate` is materialized (refreshed by the normalize hook, keyed on `runs`,
+`run_samples`, `wellness_daily`); `fitness_trend` is the per-day 28-day median, and it
+publishes nothing below `fitness_trend_min_runs = 3` estimates. 22 thresholds live in
+`analysis_config`. A Python oracle in `tests/test_fitness_views.py` recomputes the whole
+thing from raw samples and must agree row by row — and must *disagree* when the ACSM
+coefficient is deliberately wrong.
+
+**B — the summary.** Sunday **18:00–21:15 local**: first attempt, retries every 15
+minutes, `gave_up` after 21:00, one row per ISO week in `weekly_log` (claimed, so two
+callers cannot both send). Five lines: runs/km vs the 4-week average, the outdoor and
+treadmill split with the longest run, load (with the Phase 4.1 "not rated" guard read
+from `readiness_daily`), sleep hours/ratio/bedtime spread, and HRV plus the fitness
+estimate — the estimate only when three runs are in the window. **The template is the
+source of truth**, and it reuses the Phase 6 guard (numbers both ways, verdict word,
+line limits), model refusal rules and HA push; the verdict word is `Week` and the
+readiness words are forbidden. `GarminWeeklyMissed` is the seventh rule, comparing the
+collector's published window-start and deadline epochs so PromQL never needs a zone.
+
 ## Phase 6 — The morning briefing — built
 
 > Design, every line of the template and the full prompt: `docs/PHASE6_PLAN.md`
@@ -428,6 +461,18 @@ garmin/                  # repo root → deployed to /opt/docker/garmin
   password comes from `GARMIN_GRAFANA_RO_PASSWORD` in `.244`'s monitoring `.env`;
   the HA webhook URL is only in `/opt/docker/monitoring/alertmanager/secrets/`
   (owner 65534, mode 600).
+- 2026-11-27 — **The fitness estimate is an estimate, and says so.** No API field
+  carries Garmin's VO₂ max, so we derive one from the ACSM running equation and
+  Swain's %HRR ≈ %VO₂R over steady outdoor windows with the second-highest max HR of
+  the whole history. Every surface says "estimate" (column comment, panel title,
+  weekly line), the trend is a 28-day median, and nothing is published below three
+  runs. Tuning means editing an `analysis_config` row and running
+  `refresh-views --force`, never a view.
+- 2026-11-27 — **The weekly summary reuses the briefing's machinery, it does not
+  copy it.** One guard (with a pluggable verdict word), one model call (with a
+  pluggable system prompt), one push (with a pluggable thread), one log-claim
+  implementation over two tables, one scheduler loop serving three deadlines. A
+  Phase 6 test that changes would have been a Phase 6 regression.
 - 2026-11-26 — **Phase 6 briefing lives in the collector, not n8n.** One process
   already holds the lock, the clock and the database connection; a second scheduler
   on the same host would need its own mutual exclusion and its own idea of "today".

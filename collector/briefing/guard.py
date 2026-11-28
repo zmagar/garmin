@@ -23,6 +23,7 @@ __all__ = [
     "SCAN_WORDS",
     "VERDICT_SYNONYMS",
     "Verdict",
+    "VerdictWords",
     "canonical_numbers",
     "check",
 ]
@@ -55,6 +56,26 @@ _RANGE = re.compile(
 #: Everything else: integers, decimals, percentages, ``+12``.
 _NUMBER = re.compile(r"(?<![\d.,])[+-]?\d+(?:[.,]\d+)?")
 _PUNCTUATION = " \t.:;,·—–-!?\"'()[]"
+
+
+@dataclass(frozen=True)
+class VerdictWords:
+    """The first-line words a reply must use, and the verdict words it may not.
+
+    The morning briefing derives both from the day's light; the weekly summary has
+    no light, so it names its own word (``Week``) and forbids the four readiness
+    verdicts -- a weekly summary must never claim to be ``Ready`` or ``Rest``.
+    """
+
+    expected: tuple[str, ...]
+    forbidden: tuple[str, ...]
+
+
+#: The weekly summary's verdict: its own first line, none of the day's four.
+WEEKLY_VERDICT = VerdictWords(
+    expected=("week",),
+    forbidden=("ready", "green", "caution", "yellow", "red", "unknown"),
+)
 
 
 @dataclass(frozen=True)
@@ -117,11 +138,30 @@ def check(
     reply: str,
     *,
     template: Message,
-    light: str,
+    light: str | None = None,
+    verdict: VerdictWords | None = None,
     max_lines: int = MAX_LINES,
     line_limit: int = LINE_LIMIT,
 ) -> Verdict:
-    """Accept the reply only if it is the template's content, in other words."""
+    """Accept the reply only if it is the template's content, in other words.
+
+    ``light`` is the morning briefing's way in; ``verdict`` is the general one the
+    weekly summary uses. Exactly one of them is required.
+    """
+    if verdict is None and light is None:
+        raise ValueError("check() needs either light= or verdict=")
+    if verdict is None:
+        accepted = VERDICT_SYNONYMS.get(str(light), VERDICT_SYNONYMS["unknown"])
+        forbidden = tuple(
+            word
+            for other, words in SCAN_WORDS.items()
+            if other != light
+            for word in words
+        )
+    else:
+        accepted = verdict.expected
+        forbidden = verdict.forbidden
+
     text = (reply or "").strip()
     if not text:
         return Verdict(False, "empty", "no output")
@@ -131,7 +171,6 @@ def check(
         return Verdict(False, "empty", "no output")
 
     first, body = lines[0], lines[1:]
-    accepted = VERDICT_SYNONYMS.get(light, VERDICT_SYNONYMS["unknown"])
     if _clean(first) not in accepted:
         return Verdict(False, "light", f"first line {first!r}")
 
@@ -141,18 +180,14 @@ def check(
     template_text = f"{template.title}\n{template.body}"
     own_words = {
         word
-        for words in SCAN_WORDS.values()
-        for word in words
+        for word in forbidden
         if re.search(rf"\b{re.escape(word)}\b", template_text, re.IGNORECASE)
     }
-    for other, words in SCAN_WORDS.items():
-        if other == light:
+    for word in forbidden:
+        if word in own_words or word in accepted:
             continue
-        for word in words:
-            if word in own_words:
-                continue
-            if re.search(rf"\b{re.escape(word)}\b", text, re.IGNORECASE):
-                return Verdict(False, "light", f"other verdict {word!r}")
+        if re.search(rf"\b{re.escape(word)}\b", text, re.IGNORECASE):
+            return Verdict(False, "light", f"other verdict {word!r}")
 
     if not body:
         return Verdict(False, "empty", "no body")

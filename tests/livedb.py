@@ -42,6 +42,7 @@ TABLES_TO_CLEAR: tuple[str, ...] = (
     "collector_state",
     "normalize_state",
     "briefing_log",
+    "weekly_log",
 )
 
 #: The analysis thresholds back to their shipped defaults, so a test that edits
@@ -64,6 +65,29 @@ DEFAULT_CONFIG: dict[str, str] = {
     "readiness_acwr_red": "1.5",
     "readiness_acwr_min_chronic": "15",
     "hr_drift_min_duration_s": "1200",
+    # Phase 7: the fitness estimate's thresholds (migrations/009_fitness.sql).
+    "fitness_hr_max_bpm": "0",
+    "fitness_hr_max_min_runs": "20",
+    "fitness_hr_max_min_bpm": "150",
+    "fitness_hr_max_max_bpm": "210",
+    "fitness_rest_window_days": "7",
+    "fitness_rest_days_min": "3",
+    "fitness_warmup_s": "300",
+    "fitness_window_s": "60",
+    "fitness_window_min_samples": "10",
+    "fitness_window_span_s": "50",
+    "fitness_speed_cv_max": "0.05",
+    "fitness_hr_range_max_bpm": "8",
+    "fitness_hrr_min": "0.55",
+    "fitness_hrr_max": "0.85",
+    "fitness_speed_min_m_per_s": "2.2",
+    "fitness_speed_max_m_per_s": "6.0",
+    "fitness_grade_min": "-0.02",
+    "fitness_grade_max": "0.15",
+    "fitness_min_distance_m": "50",
+    "fitness_min_windows": "5",
+    "fitness_trend_window_days": "28",
+    "fitness_trend_min_runs": "3",
 }
 
 DEFAULT_TIME_ZONE = "America/Los_Angeles"

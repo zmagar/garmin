@@ -76,7 +76,7 @@ class RuleFileTests(unittest.TestCase):
         self.assertIn("groups:", self.text)
         self.assertIn("- name: garmin", self.text)
 
-    def test_all_six_rules_are_present(self):
+    def test_all_seven_rules_are_present(self):
         names = set(re.findall(r"- alert: (\w+)", self.text))
         self.assertEqual(
             names,
@@ -87,6 +87,7 @@ class RuleFileTests(unittest.TestCase):
                 "GarminWatchNotSyncing",
                 "GarminScrapeDown",
                 "GarminBriefingMissed",
+                "GarminWeeklyMissed",
             },
         )
 
@@ -246,3 +247,45 @@ class InstallDocsTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WeeklyRuleTests(unittest.TestCase):
+    """GarminWeeklyMissed: the same two-epoch comparison, one week at a time."""
+
+    def setUp(self) -> None:
+        self.text = RULES.read_text(encoding="utf-8")
+        self.rule = self.text.split("GarminWeeklyMissed", 1)[1]
+
+    def test_it_compares_the_last_send_to_this_weeks_window_start(self):
+        self.assertIn("garmin_last_weekly_timestamp_seconds", self.rule)
+        self.assertIn("garmin_weekly_window_start_timestamp_seconds", self.rule)
+        self.assertIn("garmin_weekly_deadline_timestamp_seconds", self.rule)
+
+    def test_the_comparison_is_not_inverted(self):
+        # The Phase 6 trap, in one assertion: a send *after* the window opened is
+        # success, so the alert fires when the last send is BEFORE it.
+        index = self.rule.index("garmin_last_weekly_timestamp_seconds")
+        self.assertIn("<", self.rule[index : index + 80])
+        self.assertNotIn(">", self.rule[index : index + 80].split(")")[0])
+
+    def test_no_time_zone_leaks_into_the_expression(self):
+        expression = self.rule.split("expr:", 1)[1].split("for:", 1)[0]
+        for token in ("hour(", "current_date", "now()", "America/"):
+            self.assertNotIn(token, expression)
+
+    def test_it_is_a_warning_with_both_annotations(self):
+        self.assertIn("severity: warning", self.rule)
+        self.assertIn("summary:", self.rule)
+        self.assertIn("description:", self.rule)
+
+    def test_the_promtool_cases_cover_both_seasons(self):
+        cases = RULE_TESTS.read_text(encoding="utf-8")
+        weekly = cases.split("weekly ------", 1)[1]
+        self.assertIn("garmin_weekly_window_start_timestamp_seconds", weekly)
+        # winter (02:00Z) and summer (01:00Z) openings of the same wall clock
+        self.assertIn("values: '0x2000'", weekly)
+        self.assertIn("values: '3600x2000'", weekly)
+        # a send at 18:05, a week-old send, and an evaluation before the window
+        self.assertIn("values: '300x2000'", weekly)
+        self.assertIn("values: '-604800x2000'", weekly)
+        self.assertIn("eval_time: 61200s", weekly)

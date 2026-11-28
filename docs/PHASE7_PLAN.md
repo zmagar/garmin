@@ -991,3 +991,38 @@ here is the arithmetic (an oracle and hand-computed windows), the template, the 
 the scheduling arithmetic across DST, the request shapes against stub servers, and — with
 `GARMIN_TEST_PG=1` — the views and the dedupe against real Postgres. I will not report
 the phase as done before the live tests pass against a real database.
+
+---
+
+## 20. Implementation notes (written after the build)
+
+Five things changed while implementing, all of them small and all of them in the
+direction of the approved plan:
+
+1. **The grade's endpoint bias.** The 3-sample centred average pulls both ends half a
+   sample inwards, so a linear ramp is measured over 11 intervals, not 12: the §5
+   window's grade is `(102.875 − 100.125) / 180 = 0.0152778`, not `3/180`. The
+   estimate is therefore **57.4**, not 57.7, and the downhill window is **50.4**, not
+   50.4-was-coincidence: both are pinned in `tests/test_fitness_views.py` with the
+   arithmetic in the assertion. The bias is ~8 % low on a 13-sample window and is
+   deliberately not compensated — it is a constant inside the method's own noise.
+2. **The weekly's title and the number check.** The model is given the *body*, so the
+   guard compares its reply against the body alone (`Message(title=VERDICT_WORD,
+   lines=template.lines)`). Comparing against the title as well would demand the week
+   number and the kilometres, which the reply's first line is not allowed to print.
+3. **Line 5 of the template** comes out as
+   `HRV 41 ms (inside 33–48); fitness est. 52.4 (up 1.2 in four weeks).` (67 chars).
+   The two longer forms are 86 and 73 and are rejected by `_fit`, exactly as §11.1
+   predicted. With no HRV the line starts `No HRV; ` instead of vanishing.
+4. **`log_row` over two tables.** `db.claim_briefing`/`finish_briefing`/`read_briefing_row`
+   became thin wrappers over `claim_log_row`/`finish_log_row`/`read_log_row` and a
+   `LOG_TABLES` whitelist. `BriefingRow` and `BriefingMetrics` are now aliases of
+   `LogRow`/`LogMetrics`, so every Phase 6 call site and test is unchanged.
+5. **`serve()` grew a `Track`** carrying its own `on_outcome`/`on_skipped`, so the
+   weekly arrives as one `extra_tracks` entry and the Phase 6 `morning=` arguments
+   keep working. `tests/test_serve.py`'s 22 Phase 6 tests pass untouched; the five new
+   ones drive the weekly track through the same fake clock.
+
+Also worth knowing when reading the diff: `fitness_estimate` holds a row for **every
+run**, including those with no estimate (`skipped_reason` says why), because that is
+what verify batch 3 counts; the panel filters `vo2max_est is not null`.

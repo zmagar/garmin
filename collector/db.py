@@ -36,17 +36,27 @@ __all__ = [
     "STATE_COUNTERS",
     "REFRESH_TARGETS",
     "UPSERT_CHUNK_ROWS",
+    "LogMetrics",
+    "LogRow",
     "claim_briefing",
+    "claim_log_row",
+    "claim_weekly",
     "connect",
     "connect_autocommit",
     "database_errors",
     "finish_briefing",
+    "finish_log_row",
+    "finish_weekly",
     "last_success_at",
     "latest_data_epochs",
     "migrate",
     "now",
     "read_briefing_metrics",
     "read_briefing_row",
+    "read_log_metrics",
+    "read_log_row",
+    "read_weekly_metrics",
+    "read_weekly_row",
     "read_state",
     "read_time_zone",
     "refresh_views",
@@ -81,6 +91,10 @@ _ERROR_LIMIT = 300
 #: when a normalize run actually changed one of those tables.
 REFRESH_TARGETS: Mapping[str, tuple[str, ...]] = {
     "run_hr_drift": ("runs", "run_samples"),
+    # The fitness estimate aggregates every sample of every outdoor run, and it
+    # also reads resting HR (a corrected resting rate re-derives the runs it
+    # covers), so all three tables have to trigger a refresh.
+    "fitness_estimate": ("runs", "run_samples", "wellness_daily"),
 }
 
 #: Counter columns of ``collector_state``. They mirror the Prometheus counters
@@ -662,15 +676,30 @@ class DbStateStore:
 
 
 # ---------------------------------------------------------------------------
-# The briefing log (migrations/008_briefing.sql)
+# The delivery logs (migrations/008_briefing.sql, 010_weekly.sql)
+#
+# The morning briefing and the Sunday weekly summary keep the same kind of row --
+# one per period, with the same claim/retry/stale rules -- so the SQL lives here
+# once and the table name is chosen from a whitelist. A table name never comes
+# from a caller.
 # ---------------------------------------------------------------------------
+
+#: The two delivery logs, and the column that identifies one period in each.
+LOG_TABLES: Mapping[str, str] = {
+    "briefing_log": "date",
+    "weekly_log": "week_start",
+}
 
 
 @dataclass(frozen=True)
-class BriefingRow:
-    """One day's briefing state, as the morning check needs it."""
+class LogRow:
+    """One period's delivery state.
 
-    date: date
+    ``key`` is a local date: the day for ``briefing_log``, the Monday of the ISO
+    week for ``weekly_log``.
+    """
+
+    key: date
     status: str
     source: str | None
     attempts: int
@@ -682,14 +711,32 @@ class BriefingRow:
         return self.status == "sent"
 
 
+#: The briefing's row is a ``LogRow``; the name is kept for the call sites.
+BriefingRow = LogRow
+#: The weekly summary's row, the same shape over ``week_start``.
+WeeklyRow = LogRow
+
+
 @dataclass(frozen=True)
-class BriefingMetrics:
-    """What the briefing metrics are restored from, straight out of the log."""
+class LogMetrics:
+    """What a delivery's metrics are restored from, straight out of its log."""
 
     sent_by_source: dict[str, int]
     fallbacks_by_reason: dict[str, int]
     last_sent_at: datetime | None
     last_llm_ms: int | None
+
+
+#: The briefing's metrics are a ``LogMetrics``; the name is kept for the call sites.
+BriefingMetrics = LogMetrics
+
+
+def _log_key_column(table: str) -> str:
+    """The key column of a delivery log, or a ``DbError`` for any other table."""
+    try:
+        return LOG_TABLES[table]
+    except KeyError:  # pragma: no cover - only a programming error reaches this
+        raise DbError(f"unknown delivery log {table!r}") from None
 
 
 def read_time_zone(conn: Any) -> str:
@@ -706,24 +753,34 @@ def read_time_zone(conn: Any) -> str:
     return str(row[0]).strip()
 
 
-def read_briefing_row(conn: Any, day: date) -> BriefingRow | None:
+def read_log_row(conn: Any, table: str, key: date) -> LogRow | None:
+    """One period's row, or ``None`` when nothing has been attempted yet."""
+    column = _log_key_column(table)
     with conn.cursor() as cur:
         cur.execute(
-            "select date, status, source, attempts, sent_at, error "
-            "from briefing_log where date = %s",
-            (day,),
+            f"select {column}, status, source, attempts, sent_at, error "  # noqa: S608
+            f"from {table} where {column} = %s",
+            (key,),
         )
         row = cur.fetchone()
     if row is None:
         return None
-    return BriefingRow(
-        date=row[0], status=row[1], source=row[2], attempts=row[3],
+    return LogRow(
+        key=row[0], status=row[1], source=row[2], attempts=row[3],
         sent_at=row[4], error=row[5],
     )
 
 
-def claim_briefing(conn: Any, day: date, *, force: bool = False) -> int | None:
-    """Claim today's briefing. ``None`` means someone already sent it.
+def read_briefing_row(conn: Any, day: date) -> LogRow | None:
+    return read_log_row(conn, "briefing_log", day)
+
+
+def read_weekly_row(conn: Any, week_start: date) -> LogRow | None:
+    return read_log_row(conn, "weekly_log", week_start)
+
+
+def claim_log_row(conn: Any, table: str, key: date, *, force: bool = False) -> int | None:
+    """Claim one period. ``None`` means someone already sent it.
 
     One statement, so two callers cannot both win: a row whose status is already
     ``sent`` is not claimable, a ``failed`` one is, and the attempt counter moves
@@ -731,35 +788,45 @@ def claim_briefing(conn: Any, day: date, *, force: bool = False) -> int | None:
 
     Two deliberate exceptions, both narrow:
 
-    * ``force`` (``briefing --force``) may claim a ``sent`` row again. Without it the
-      flag would be a no-op, because the row it wants to re-send is the one the
-      guard exists to protect.
+    * ``force`` (``briefing --force``, ``weekly --force``) may claim a ``sent`` row
+      again. Without it the flag would be a no-op, because the row it wants to
+      re-send is the one the guard exists to protect.
     * a row stuck in ``sending`` is claimable again after ten minutes, so a process
-      killed mid-push cannot block the day forever. A retry never lands in
-      ``sending`` (a failed attempt records ``failed``), so only a crash can leave
-      one there, and ten minutes is less than the fifteen-minute tick.
+      killed mid-push cannot block the day (or the week) forever. A retry never
+      lands in ``sending`` (a failed attempt records ``failed``), so only a crash
+      can leave one there.
     """
+    column = _log_key_column(table)
     with conn.transaction(), conn.cursor() as cur:
         cur.execute(
-            "insert into briefing_log (date, status, attempts, updated_at) "
+            f"insert into {table} ({column}, status, attempts, updated_at) "  # noqa: S608
             "values (%s, 'sending', 1, now()) "
-            "on conflict (date) do update "
-            "   set status = 'sending', attempts = briefing_log.attempts + 1, "
+            f"on conflict ({column}) do update "
+            f"   set status = 'sending', attempts = {table}.attempts + 1, "
             "       updated_at = now() "
             " where %s "
-            "    or (briefing_log.status <> 'sent' "
-            "        and (briefing_log.status <> 'sending' "
-            "             or briefing_log.updated_at < now() - interval '10 minutes')) "
+            f"    or ({table}.status <> 'sent' "
+            f"        and ({table}.status <> 'sending' "
+            f"             or {table}.updated_at < now() - interval '10 minutes')) "
             "returning attempts",
-            (day, force),
+            (key, force),
         )
         row = cur.fetchone()
     return None if row is None else int(row[0])
 
 
-def finish_briefing(
+def claim_briefing(conn: Any, day: date, *, force: bool = False) -> int | None:
+    return claim_log_row(conn, "briefing_log", day, force=force)
+
+
+def claim_weekly(conn: Any, week_start: date, *, force: bool = False) -> int | None:
+    return claim_log_row(conn, "weekly_log", week_start, force=force)
+
+
+def finish_log_row(
     conn: Any,
-    day: date,
+    table: str,
+    key: date,
     *,
     status: str,
     source: str | None = None,
@@ -775,9 +842,10 @@ def finish_briefing(
     A ``None`` argument leaves that column alone: ``gave_up`` must not erase the text
     of the last attempt, which is the only record of what was tried.
     """
+    column = _log_key_column(table)
     with conn.transaction(), conn.cursor() as cur:
         cur.execute(
-            "update briefing_log set "
+            f"update {table} set "  # noqa: S608
             "       status = %s, "
             "       source = coalesce(%s, source), "
             "       title = coalesce(%s, title), "
@@ -787,39 +855,86 @@ def finish_briefing(
             "       error = %s, "
             "       updated_at = now(), "
             "       sent_at = case when %s then now() else sent_at end "
-            " where date = %s",
-            (status, source, title, body, llm_model, llm_ms, error, sent, day),
+            f" where {column} = %s",
+            (status, source, title, body, llm_model, llm_ms, error, sent, key),
         )
 
 
-def read_briefing_metrics(conn: Any) -> BriefingMetrics:
-    """The restore source for the briefing metrics: the log is the counter.
+def finish_briefing(
+    conn: Any,
+    day: date,
+    *,
+    status: str,
+    source: str | None = None,
+    title: str | None = None,
+    body: str | None = None,
+    llm_model: str | None = None,
+    llm_ms: int | None = None,
+    error: str | None = None,
+    sent: bool = False,
+) -> None:
+    finish_log_row(
+        conn, "briefing_log", day, status=status, source=source, title=title,
+        body=body, llm_model=llm_model, llm_ms=llm_ms, error=error, sent=sent,
+    )
+
+
+def finish_weekly(
+    conn: Any,
+    week_start: date,
+    *,
+    status: str,
+    source: str | None = None,
+    title: str | None = None,
+    body: str | None = None,
+    llm_model: str | None = None,
+    llm_ms: int | None = None,
+    error: str | None = None,
+    sent: bool = False,
+) -> None:
+    finish_log_row(
+        conn, "weekly_log", week_start, status=status, source=source, title=title,
+        body=body, llm_model=llm_model, llm_ms=llm_ms, error=error, sent=sent,
+    )
+
+
+def read_log_metrics(conn: Any, table: str) -> LogMetrics:
+    """The restore source for a delivery's metrics: the log is the counter.
 
     Fallbacks are counted from rows that were **sent**: a fallback that then failed to
     send is recorded with the send error, which is the more useful half of the story,
     and its live counter is not restored here.
     """
+    _log_key_column(table)
     with conn.cursor() as cur:
         cur.execute(
-            "select coalesce(source, 'template'), count(*) from briefing_log "
+            f"select coalesce(source, 'template'), count(*) from {table} "  # noqa: S608
             " where status = 'sent' group by 1"
         )
         sent = {str(name): int(count) for name, count in cur.fetchall()}
         cur.execute(
-            "select split_part(error, ':', 2), count(*) from briefing_log "
+            f"select split_part(error, ':', 2), count(*) from {table} "  # noqa: S608
             " where error like 'llm:%%' group by 1"
         )
         fallbacks = {str(name): int(count) for name, count in cur.fetchall() if name}
-        cur.execute("select max(sent_at) from briefing_log where status = 'sent'")
+        cur.execute(f"select max(sent_at) from {table} where status = 'sent'")  # noqa: S608
         last_sent = cur.fetchone()[0]
         cur.execute(
-            "select llm_ms from briefing_log where llm_ms is not null "
+            f"select llm_ms from {table} where llm_ms is not null "  # noqa: S608
             " order by updated_at desc limit 1"
         )
         row = cur.fetchone()
-    return BriefingMetrics(
+    return LogMetrics(
         sent_by_source=sent,
         fallbacks_by_reason=fallbacks,
         last_sent_at=last_sent,
         last_llm_ms=None if row is None else int(row[0]),
     )
+
+
+def read_briefing_metrics(conn: Any) -> LogMetrics:
+    return read_log_metrics(conn, "briefing_log")
+
+
+def read_weekly_metrics(conn: Any) -> LogMetrics:
+    return read_log_metrics(conn, "weekly_log")

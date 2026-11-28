@@ -48,6 +48,13 @@ DEFAULT_LAST_ATTEMPT = "10:30"
 DEFAULT_WINDOW_END = "10:45"
 DEFAULT_CHECK_EVERY_MIN = 15
 
+#: The weekly summary: Sunday evening, for the ISO week that is ending.
+DEFAULT_WEEKLY_SEND_AT = "18:00"
+DEFAULT_WEEKLY_LAST_ATTEMPT = "21:00"
+DEFAULT_WEEKLY_WINDOW_END = "21:15"
+DEFAULT_WEEKLY_CHECK_EVERY_MIN = 15
+DEFAULT_WEEKLY_DASHBOARD_URL = "http://192.168.0.244:3000/d/garmin-runs"
+
 #: Postgres defaults match the `db` service in docker-compose.yml. psycopg reads
 #: the same PG* names itself, but they are resolved here so `migrate` can print
 #: its target and so a typo fails with a message instead of a stack trace.
@@ -292,3 +299,51 @@ class BriefingSettings:
 
     def llm_seconds(self) -> float:
         return self.llm_timeout_s
+
+
+@dataclass(frozen=True)
+class WeeklySettings:
+    """The weekly summary's schedule, on top of the briefing's delivery settings.
+
+    The phone, the token and the model are the briefing's: one Ollama, one HA, one
+    place a secret lives. Only the timing and the dashboard link are new.
+    """
+
+    send_at: time
+    last_attempt: time
+    window_end: time
+    every_min: int
+    dashboard_url: str
+    delivery: BriefingSettings
+
+    @classmethod
+    def from_env(
+        cls,
+        environ: Mapping[str, str] | None = None,
+        *,
+        delivery: BriefingSettings | None = None,
+    ) -> "WeeklySettings":
+        env = os.environ if environ is None else environ
+        return cls(
+            send_at=_clock_setting(env, "WEEKLY_SEND_AT", DEFAULT_WEEKLY_SEND_AT),
+            last_attempt=_clock_setting(
+                env, "WEEKLY_LAST_ATTEMPT", DEFAULT_WEEKLY_LAST_ATTEMPT
+            ),
+            window_end=_clock_setting(env, "WEEKLY_WINDOW_END", DEFAULT_WEEKLY_WINDOW_END),
+            every_min=_number(
+                env, "WEEKLY_CHECK_EVERY_MIN", DEFAULT_WEEKLY_CHECK_EVERY_MIN, int,
+                minimum=1, maximum=180,
+            ),
+            dashboard_url=(
+                env.get("WEEKLY_DASHBOARD_URL") or DEFAULT_WEEKLY_DASHBOARD_URL
+            ).strip(),
+            delivery=delivery if delivery is not None else BriefingSettings.from_env(env),
+        )
+
+    @property
+    def can_send(self) -> bool:
+        return self.delivery.can_send
+
+    @property
+    def llm_enabled(self) -> bool:
+        return self.delivery.llm_enabled

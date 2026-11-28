@@ -22,6 +22,7 @@ __all__ = [
     "LlmResult",
     "Refusal",
     "SYSTEM_PROMPT",
+    "WEEKLY_SYSTEM_PROMPT",
     "assert_local_model",
     "assert_local_url",
     "build_prompt",
@@ -120,6 +121,23 @@ class LlmResult:
         return f"LlmResult(model={self.model!r}, ms={self.ms}, chars={len(self.text)})"
 
 
+#: The weekly summary's rules: the same guard, a different first line.
+WEEKLY_SYSTEM_PROMPT = """You are rewording a personal summary of one week of running, sleep and recovery
+for the person whose data it is. You are not a doctor and you give no advice.
+
+Follow every rule:
+1. Keep every number exactly as it is written. Do not add a number, drop a number,
+   round it, convert it, or write it out in words.
+2. Do not add any information that is not in the summary.
+3. Do not add advice, causes, diagnoses, or medical claims.
+4. Your first line is the word Week on its own, nothing else on that line. Your
+   second line starts the reworded summary. Never say Ready, Caution, Rest or
+   Unknown: this is a week, not a morning verdict.
+5. Keep it the same length: at most 5 lines, each under 70 characters. Plain text.
+   No lists, no markdown, no emoji, no greeting, no sign-off, no questions.
+6. If something is missing in the summary, say that it is missing."""
+
+
 def reword(
     *,
     body: str,
@@ -128,6 +146,7 @@ def reword(
     url: str,
     timeout_s: float,
     keep_alive: str,
+    system_prompt: str | None = None,
 ) -> LlmResult:
     """Ask the local model to reword ``body``; raise :class:`LlmError` on failure."""
     assert_local_model(model)
@@ -135,7 +154,7 @@ def reword(
 
     payload = {
         "model": model,
-        "system": SYSTEM_PROMPT,
+        "system": system_prompt or SYSTEM_PROMPT,
         "prompt": build_prompt(light_word, body),
         "stream": False,
         "think": False,

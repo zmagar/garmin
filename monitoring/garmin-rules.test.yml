@@ -211,3 +211,99 @@ tests:
       - eval_time: 106200s
         alertname: GarminBriefingMissed
         exp_alerts: []
+
+  # ------------------------------------------------------------ weekly ------
+  # A real Sunday: 18:00 opens the window (offset 0), 21:00 is the last attempt,
+  # 21:15 is the deadline (11700 s), and the check is at 21:30 (12600 s). The clock
+  # is synthetic (promtool starts at 1970-01-01Z), so the offsets are what matters.
+  - interval: 1m
+    input_series:
+      - series: 'garmin_weekly_window_start_timestamp_seconds'
+        values: '0x2000'
+      - series: 'garmin_weekly_deadline_timestamp_seconds'
+        values: '11700x2000'
+      - series: 'garmin_last_weekly_timestamp_seconds'
+        values: '300x2000'
+    alert_rule_test:
+      # Winter: sent Sunday 18:05, evaluated 21:30 -> quiet.
+      - eval_time: 12600s
+        alertname: GarminWeeklyMissed
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      # Summer: the same Sunday an hour later in UTC -- what PDT does to every
+      # absolute epoch. The offsets are unchanged, so the rule is unchanged.
+      - series: 'garmin_weekly_window_start_timestamp_seconds'
+        values: '3600x2000'
+      - series: 'garmin_weekly_deadline_timestamp_seconds'
+        values: '15300x2000'
+      - series: 'garmin_last_weekly_timestamp_seconds'
+        values: '3900x2000'
+    alert_rule_test:
+      - eval_time: 16200s
+        alertname: GarminWeeklyMissed
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      # Never sent: the series is 0, which is before this week's window opened.
+      - series: 'garmin_weekly_window_start_timestamp_seconds'
+        values: '0x2000'
+      - series: 'garmin_weekly_deadline_timestamp_seconds'
+        values: '11700x2000'
+      - series: 'garmin_last_weekly_timestamp_seconds'
+        values: '0x2000'
+    alert_rule_test:
+      - eval_time: 12600s
+        alertname: GarminWeeklyMissed
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "No Garmin weekly summary this week"
+              description: "Check 'docker compose logs scheduler | grep weekly' on .227: a failed HA push, a week with no data, or a stopped scheduler."
+
+  - interval: 1m
+    input_series:
+      # Last week's send only: 604800 s (one week) before this window opened.
+      - series: 'garmin_weekly_window_start_timestamp_seconds'
+        values: '0x2000'
+      - series: 'garmin_weekly_deadline_timestamp_seconds'
+        values: '11700x2000'
+      - series: 'garmin_last_weekly_timestamp_seconds'
+        values: '-604800x2000'
+    alert_rule_test:
+      - eval_time: 12600s
+        alertname: GarminWeeklyMissed
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "No Garmin weekly summary this week"
+              description: "Check 'docker compose logs scheduler | grep weekly' on .227: a failed HA push, a week with no data, or a stopped scheduler."
+
+  - interval: 1m
+    input_series:
+      # Sunday 17:00, before the window opens at 18:00 (64800 s). Not yet.
+      - series: 'garmin_weekly_window_start_timestamp_seconds'
+        values: '64800x2000'
+      - series: 'garmin_weekly_deadline_timestamp_seconds'
+        values: '76500x2000'
+      - series: 'garmin_last_weekly_timestamp_seconds'
+        values: '0x2000'
+    alert_rule_test:
+      - eval_time: 61200s
+        alertname: GarminWeeklyMissed
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      # The collector is down, so neither weekly gauge exists. GarminMetricsDown
+      # covers that; this rule must stay silent.
+      - series: 'garmin_last_weekly_timestamp_seconds'
+        values: '0x2000'
+    alert_rule_test:
+      - eval_time: 12600s
+        alertname: GarminWeeklyMissed
+        exp_alerts: []
