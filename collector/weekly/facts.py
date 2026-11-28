@@ -116,7 +116,17 @@ select b.week_start,
                  as low_ms,
              x.base_mean_ms + analysis_cfg('readiness_hrv_yellow_sd') * x.base_sd_ms
                  as high_ms,
-             x.band
+             -- The band of the number we PRINT (the 7-day mean), not the view's band,
+             -- which is last night's: on .227 (2026-11-28) a 30 ms week inside
+             -- 28-37 read "below 28-37" because last night alone was low.
+             case
+               when x.week_mean_ms is null or x.base_sd_ms is null then null
+               when x.week_mean_ms < x.base_mean_ms - analysis_cfg('readiness_hrv_red_sd') * x.base_sd_ms
+                 then 'red'
+               when x.week_mean_ms < x.base_mean_ms - analysis_cfg('readiness_hrv_yellow_sd') * x.base_sd_ms
+                 then 'yellow'
+               else 'green'
+             end as band
         from hrv_vs_baseline x
        where x.date = b.as_of
   ) h on true

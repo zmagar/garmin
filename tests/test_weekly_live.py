@@ -94,6 +94,23 @@ class WeeklyFactsLiveTests(LiveDatabaseCase):
     def facts(self):
         return facts_module.gather(self.conn, self.week_start)
 
+    def test_the_hrv_word_describes_the_printed_week_mean(self):
+        # .227, 2026-11-28: "HRV was 30 ms (... below 28-37)" -- the 7-day mean was
+        # inside the range, the word came from last night's band. Here: a 35/45
+        # baseline (range about 35-45), a normal week, and one low night today.
+        week_start = self.today - timedelta(days=self.today.isoweekday() - 1)
+        for back in range(70, 0, -1):
+            day = self.today - timedelta(days=back)
+            self.add_hrv(day, 40 if back <= 6 else (35 if back % 2 else 45))
+        self.add_hrv(self.today, 30)                      # last night alone is low
+        self.conn.commit()
+        night_band = self.scalar(
+            "select band from hrv_vs_baseline where date = %s", (self.today,))
+        week = facts_module.gather(self.conn, week_start)
+        self.assertNotEqual(night_band, "green", "the fixture needs a low night")
+        self.assertEqual(week.hrv_band, "green")
+        self.assertIn("inside", render(week).lines[-1])
+
     def test_a_week_in_progress_reads_point_facts_as_of_today(self):
         # .227 dry run on Friday 2026-11-27: load/HRV were read at the coming
         # Sunday, which has no rows yet, so the message said "no data".

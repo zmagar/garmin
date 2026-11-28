@@ -106,7 +106,7 @@ def _hrv_phrase(facts: WeeklyFacts, *, with_delta: bool) -> str | None:
 
 
 def _band_word(facts: WeeklyFacts) -> str:
-    """The word follows the view's own band, so text and number cannot disagree."""
+    """The word follows the band of the printed 7-day mean (computed in FACTS_SQL)."""
     if facts.hrv_band == "green":
         return "inside"
     if facts.hrv_band == "yellow":
