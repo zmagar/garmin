@@ -9,7 +9,7 @@ dropped when there is no shorter way to say it.
 
 from __future__ import annotations
 
-from ..briefing.message import LINE_LIMIT, Message, _fit
+from ..briefing.message import LINE_LIMIT, Message, _fit, above_range
 from .facts import WeeklyFacts
 
 __all__ = [
@@ -107,6 +107,8 @@ def _hrv_phrase(facts: WeeklyFacts, *, with_delta: bool) -> str | None:
 
 def _band_word(facts: WeeklyFacts) -> str:
     """The word follows the band of the printed 7-day mean (computed in FACTS_SQL)."""
+    if facts.hrv_band == "green" and above_range(facts.hrv_ms, facts.hrv_range):
+        return "above"
     if facts.hrv_band == "green":
         return "inside"
     if facts.hrv_band == "yellow":

@@ -313,3 +313,21 @@ class NoNoneTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HrvAboveRangeTests(unittest.TestCase):
+    """The bands only have a low side, so a high night is green -- but not "inside"."""
+
+    def line(self, **kw):
+        return next(l for l in render(facts(**kw)).lines if l.startswith("HRV"))
+
+    def test_a_night_above_the_range_says_above(self):
+        # .227, 2026-11-30: "HRV 39 ms, inside your 28–37 range."
+        self.assertEqual(self.line(hrv_ms="39 ms", hrv_range="28–37", hrv_band="green"),
+                         "HRV 39 ms, above your 28–37 range.")
+
+    def test_the_top_edge_itself_is_inside(self):
+        self.assertIn("inside", self.line(hrv_ms="37 ms", hrv_range="28–37", hrv_band="green"))
+
+    def test_below_is_unchanged(self):
+        self.assertIn("below your 28–37", self.line(hrv_ms="27 ms", hrv_range="28–37", hrv_band="yellow"))

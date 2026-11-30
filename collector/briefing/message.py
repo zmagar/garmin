@@ -121,7 +121,9 @@ def _hrv_line(facts: Facts) -> str:
         return f"HRV {facts.hrv_ms}, no baseline yet."
     # The band is the view's own verdict; the range is its yellow edge
     # (mean ± readiness_hrv_yellow_sd × SD), so the words cannot disagree with it.
-    if facts.hrv_band == "green":
+    if facts.hrv_band == "green" and above_range(facts.hrv_ms, facts.hrv_range):
+        tail = f"above your {facts.hrv_range} range"
+    elif facts.hrv_band == "green":
         tail = f"inside your {facts.hrv_range} range"
     elif facts.hrv_band == "yellow":
         tail = f"below your {facts.hrv_range} range"
@@ -179,3 +181,22 @@ def render(facts: Facts) -> Message:
         _run_line(facts),
     )
     return Message(title=title, lines=lines)
+
+
+def above_range(value: str | None, hrv_range: str | None) -> bool:
+    """True when the printed value is above the printed range's top edge.
+
+    The bands only have a LOW side (yellow/red = below), so a high night is
+    "green", and "39 ms, inside your 28–37 range" was printed on .227 on
+    2026-11-30. Compared on the printed integers, so the words always agree with
+    the numbers the reader sees.
+    """
+    if not value or not hrv_range or "–" not in hrv_range:
+        return False
+    try:
+        shown = int(str(value).split()[0])
+        top = int(hrv_range.split("–")[1])
+    except ValueError:
+        return False
+    return shown > top
+

@@ -270,3 +270,12 @@ class FrozenTests(unittest.TestCase):
         week = facts()
         self.assertIsInstance(week.week_start, date)
         self.assertEqual(week.week_end - week.week_start, __import__("datetime").timedelta(days=6))
+
+
+class WeeklyHrvAboveTests(unittest.TestCase):
+    def test_a_week_mean_above_the_range_says_above(self):
+        week = facts(week_mean_ms=40, previous_week_ms=36, low_ms=Decimal("28.2"),
+                     high_ms=Decimal("37.1"), band="green")
+        line = render(week).lines[-1]
+        self.assertIn("above 28–37", line)
+        self.assertNotIn("inside", line)
