@@ -180,7 +180,26 @@ def render(facts: Facts) -> Message:
         _load_line(facts),
         _run_line(facts),
     )
+    strain = strain_line(facts)
+    if strain:
+        lines = (strain, *lines)        # first, so it is visible on the lock screen
     return Message(title=title, lines=lines)
+
+
+def strain_line(facts: Facts) -> str | None:
+    """Resting HR up, HRV low and breathing up together (``strain_daily``, 011).
+
+    Worded as strain, not illness: on real data the three move together on
+    illness, travel, holidays and hard efforts alike, and on the one confirmed
+    illness they arrived with the first symptoms, not before.
+    """
+    if not facts.strain_rhr_up or not facts.strain_resp_up:
+        return None
+    return _fit([
+        f"Strain signs: resting HR {facts.strain_rhr_up}, HRV low, breathing "
+        f"{facts.strain_resp_up}. Go easy today.",
+        f"Strain signs: resting HR {facts.strain_rhr_up}, breathing {facts.strain_resp_up}.",
+    ])
 
 
 def above_range(value: str | None, hrv_range: str | None) -> bool:

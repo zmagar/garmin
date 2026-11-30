@@ -59,12 +59,16 @@ select day.d                                             as date,
        analysis_cfg('readiness_acwr_yellow')      as acwr_yellow,
        analysis_cfg('readiness_acwr_red')         as acwr_red,
        analysis_cfg('readiness_acwr_min_chronic') as acwr_min_chronic,
+       st.strained,
+       st.resting_hr_up_bpm,
+       st.respiration_up_per_min,
        (now() at time zone analysis_tz())::date  as local_today
 from day
 left join readiness_daily r on r.date = day.d
 left join sleep_vs_baseline s on s.date = day.d
 left join hrv_vs_baseline   h on h.date = day.d
 left join training_load     t on t.date = day.d - 1
+left join strain_daily      st on st.date = day.d
 """
 
 #: Yesterday's main run: the longest one, earliest start as the tie-break.
@@ -192,6 +196,9 @@ class Facts:
     acwr_yellow: str
     acwr_red: str
     run: RunFacts | None
+    #: Strain signs (011): None on a normal day, else the two printed deltas.
+    strain_rhr_up: str | None = None     # "+9"
+    strain_resp_up: str | None = None    # "+3" / "+1.5"
 
     @classmethod
     def from_rows(cls, row: dict, run_row: dict | None = None) -> "Facts":
@@ -261,6 +268,10 @@ class Facts:
             acwr_yellow=fmt_threshold(row.get("acwr_yellow")),
             acwr_red=fmt_threshold(row.get("acwr_red")),
             run=run,
+            strain_rhr_up=(_signed(row.get("resting_hr_up_bpm"), places=0)
+                           if row.get("strained") else None),
+            strain_resp_up=(_signed(row.get("respiration_up_per_min"), places=1)
+                            if row.get("strained") else None),
         )
 
     def as_dict(self) -> dict:
@@ -282,6 +293,8 @@ class Facts:
             "acwr": self.acwr,
             "acwr_yellow": self.acwr_yellow,
             "acwr_red": self.acwr_red,
+            "strain_rhr_up": self.strain_rhr_up,
+            "strain_resp_up": self.strain_resp_up,
             "run": None if self.run is None else {
                 "activity_id": self.run.activity_id,
                 "distance_km": self.run.distance_km,
@@ -292,6 +305,16 @@ class Facts:
                 "easy": self.run.easy,
             },
         }
+
+
+def _signed(value: Any, *, places: int) -> str | None:
+    """'+9', '+3', '+1.5': rounded half up, trailing '.0' dropped, always signed."""
+    if value is None:
+        return None
+    quantum = Decimal(1) if places == 0 else Decimal(1).scaleb(-places)
+    rounded = _decimal(value).quantize(quantum, rounding=ROUND_HALF_UP)
+    text = format(rounded.normalize(), "f") if rounded != rounded.to_integral() else str(int(rounded))
+    return f"+{text}" if rounded > 0 else text
 
 
 def _rows(cursor: Any, sql: str, params: dict) -> list[dict]:

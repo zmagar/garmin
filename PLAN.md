@@ -512,6 +512,14 @@ garmin/                  # repo root → deployed to /opt/docker/garmin
   repeats it), and the HRV word is computed from the printed 7-day mean, not
   last night's band ("30 ms … below 28–37" was the first real send).
 
+- 2026-11-30 — **Strain signs, not an illness warning** (`011`). On real data
+  resting HR, HRV and breathing move together on illness *and* on travel,
+  holidays and hard efforts, and on the one confirmed illness, they arrived with the symptoms, not before.
+  So `strain_daily` flags mornings with resting HR ≥ +5 over its 28-day median,
+  HRV ≤ −1.4 SD and breathing ≥ +1 over its median (about four clusters a year),
+  and the briefing leads with "Strain signs: … Go easy today." Thresholds are
+  `analysis_config` rows.
+
 ## Open questions for me
 
 - None right now.

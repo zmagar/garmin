@@ -191,6 +191,9 @@ def check(
 
     if not body:
         return Verdict(False, "empty", "no body")
+    # A template may carry one extra line on an unusual day (the strain line, 011);
+    # the reply may be as long as the template it rewords, never longer.
+    max_lines = max(max_lines, len(template.lines))
     if len(body) > max_lines:
         return Verdict(False, "length", f"{len(body)} lines")
     for line in body:

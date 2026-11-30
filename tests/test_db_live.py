@@ -82,6 +82,7 @@ class LiveDatabaseTests(LiveDatabaseCase):
                 "008_briefing",
                 "009_fitness",
                 "010_weekly",
+                "011_strain",
             ],
         )
         self.assertEqual(self.skipped, [])

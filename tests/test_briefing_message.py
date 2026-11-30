@@ -331,3 +331,33 @@ class HrvAboveRangeTests(unittest.TestCase):
 
     def test_below_is_unchanged(self):
         self.assertIn("below your 28–37", self.line(hrv_ms="27 ms", hrv_range="28–37", hrv_band="yellow"))
+
+
+class StrainLineTests(unittest.TestCase):
+    """011: the strain line leads the body on a strained morning, and only then."""
+
+    def test_no_strain_no_line(self):
+        self.assertFalse(any(l.startswith("Strain") for l in render(facts()).lines))
+        self.assertEqual(len(render(facts()).lines), MAX_LINES)
+
+    def test_a_strained_morning_leads_with_the_line(self):
+        # 2026-11-28 on .227: resting HR +9.5, breathing +3
+        message = render(facts(strain_rhr_up="+10", strain_resp_up="+3"))
+        self.assertEqual(message.lines[0],
+                         "Strain signs: resting HR +10, HRV low, breathing +3. Go easy today.")
+        self.assertEqual(len(message.lines), MAX_LINES + 1)
+        self.assertTrue(all(len(l) <= LINE_LIMIT for l in message.lines))
+
+    def test_the_guard_accepts_a_reply_as_long_as_the_template(self):
+        from collector.briefing.guard import check
+        template = render(facts(strain_rhr_up="+10", strain_resp_up="+3"))
+        reply = "Caution\n" + "\n".join(template.lines)
+        self.assertTrue(check(reply, template=template, light="yellow").ok)
+
+    def test_the_guard_still_rejects_dropping_the_strain_numbers(self):
+        from collector.briefing.guard import check
+        template = render(facts(strain_rhr_up="+10", strain_resp_up="+3"))
+        reply = "Caution\n" + "\n".join(template.lines[1:])
+        verdict = check(reply, template=template, light="yellow")
+        self.assertFalse(verdict.ok)
+        self.assertEqual(verdict.reason, "number")
