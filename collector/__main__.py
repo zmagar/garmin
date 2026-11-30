@@ -9,6 +9,8 @@
     python -m collector refresh-views [--force]      # refresh the materialized views
     python -m collector briefing [--date D] [--dry-run] [--no-llm] [--force]
                                                      # the morning briefing
+    python -m collector weekly [--week D] [--dry-run] [--no-llm] [--force]
+                                                     # the Sunday weekly summary
 
 Logs go to stderr, one line per HTTP request plus one line per stored/skipped
 file. The single machine-readable summary line goes to stdout, so
@@ -219,6 +221,40 @@ def _build_parser() -> argparse.ArgumentParser:
         "--force",
         action="store_true",
         help="ignore the once-per-day rule (and allow sending a past --date)",
+    )
+
+    weekly_parser = subparsers.add_parser(
+        "weekly",
+        help="build (and send) the weekly summary for one ISO week",
+        description=(
+            "Ask the Phase 4 and 7 views about one ISO week (Monday to Sunday), render "
+            "the template, optionally let the local model reword it (and check what it "
+            "said), then push it to the phone. Normally the scheduler does this on "
+            "Sunday evening; this command is for a dry run and for when a week went "
+            "wrong."
+        ),
+    )
+    weekly_parser.add_argument(
+        "--week",
+        type=_iso_date,
+        default=None,
+        metavar="YYYY-MM-DD",
+        help="any day of the ISO week to summarise (default: this week)",
+    )
+    weekly_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print the facts, the template, the model's text and the verdict; send nothing",
+    )
+    weekly_parser.add_argument(
+        "--no-llm",
+        action="store_true",
+        help="skip the model even when BRIEFING_LLM_MODEL is set",
+    )
+    weekly_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="ignore the once-per-week rule (and allow sending a past week)",
     )
 
     subparsers.add_parser(
@@ -537,8 +573,18 @@ def _run_serve(args: argparse.Namespace) -> int:
 
     from . import db
     from .briefing import run as briefing_run
+    from .config import WeeklySettings
     from .runcycle import POLICY_SKIP, local_now, refresh_sleep_stage, run_cycle
-    from .serve import MorningSchedule, serve, window_epochs
+    from .serve import (
+        MorningSchedule,
+        Track,
+        WeeklySchedule,
+        next_weekly_check,
+        serve,
+        weekly_window_epochs,
+        window_epochs,
+    )
+    from .weekly import run as weekly_run
 
     settings = Settings.from_env()
     db_settings = DbSettings.from_env()
@@ -549,6 +595,8 @@ def _run_serve(args: argparse.Namespace) -> int:
     #: The last briefing epoch, restored from the log and updated on every send, so
     #: the window-start gauge can be published before the first check of the day.
     last_briefing: dict[str, float | None] = {"epoch": None}
+    #: The same for the weekly summary, over whole weeks.
+    last_weekly: dict[str, float | None] = {"epoch": None}
 
     zone_name = (os.environ.get("TZ") or "").strip()
     try:
@@ -565,6 +613,10 @@ def _run_serve(args: argparse.Namespace) -> int:
             metrics.restore_briefing(restore)
             if restore.last_sent_at is not None:
                 last_briefing["epoch"] = restore.last_sent_at.timestamp()
+            weekly_restore = db.read_weekly_metrics(conn)
+            metrics.restore_weekly(weekly_restore)
+            if weekly_restore.last_sent_at is not None:
+                last_weekly["epoch"] = weekly_restore.last_sent_at.timestamp()
             zone_name = db.read_time_zone(conn)
     except _database_failures() as exc:
         log.warning(
@@ -593,21 +645,34 @@ def _run_serve(args: argparse.Namespace) -> int:
         every_min=briefing.every_min,
         zone=zone,
     )
+    weekly = WeeklySettings.from_env(delivery=briefing)
+    weekly_schedule = WeeklySchedule(
+        send_at=weekly.send_at,
+        every_min=weekly.every_min,
+        window_end=weekly.window_end,
+        zone=zone,
+    )
 
-    def publish_window(local_now: Any) -> None:
-        """Publish today's 06:00 and 10:45 so the rule needs no time zone.
+    def publish_windows(local_now: Any) -> None:
+        """Publish each window as two epochs so the rules need no time zone.
 
-        Only when the morning track exists: with no HA token there is no briefing to
-        miss, and an absent series is what keeps GarminBriefingMissed quiet.
+        Only for a track that exists: with no HA token there is no message to miss,
+        and an absent series is what keeps the two missed rules quiet.
         """
-        if morning is None:
-            return
-        start_epoch, deadline_epoch = window_epochs(
-            local_now, schedule, last_briefing=last_briefing["epoch"]
-        )
-        metrics.set_briefing_window(
-            start_epoch=start_epoch, deadline_epoch=deadline_epoch
-        )
+        if morning is not None:
+            start_epoch, deadline_epoch = window_epochs(
+                local_now, schedule, last_briefing=last_briefing["epoch"]
+            )
+            metrics.set_briefing_window(
+                start_epoch=start_epoch, deadline_epoch=deadline_epoch
+            )
+        if weekly_track is not None:
+            start_epoch, deadline_epoch = weekly_window_epochs(
+                local_now, weekly_schedule, last_weekly=last_weekly["epoch"]
+            )
+            metrics.set_weekly_window(
+                start_epoch=start_epoch, deadline_epoch=deadline_epoch
+            )
 
     def sleep_is_loaded(conn: Any, day: Any) -> bool:
         with conn.cursor() as cur:
@@ -620,7 +685,7 @@ def _run_serve(args: argparse.Namespace) -> int:
     def morning_job() -> Any:
         """One 15-minute check: the lock, the sleep refresh, the send."""
         local_now = datetime.now(zone)
-        publish_window(local_now)
+        publish_windows(local_now)
         with db.connect(db_settings) as conn:
             store = db.DbStateStore(conn, settings=db_settings)
 
@@ -652,14 +717,48 @@ def _run_serve(args: argparse.Namespace) -> int:
             row = db.read_briefing_row(conn, local_now.date())
             if row is not None and row.sent_at is not None:
                 last_briefing["epoch"] = row.sent_at.timestamp()
-                publish_window(local_now)
+                publish_windows(local_now)
             return result
 
     def note_morning(outcome: Any) -> None:
         """The check counts its own outcome; here we remember the send and persist."""
         if getattr(outcome, "action", None) == "sent":
             last_briefing["epoch"] = datetime.now(zone).timestamp()
-            publish_window(datetime.now(zone))
+            publish_windows(datetime.now(zone))
+        persist_counters()
+
+    def weekly_job() -> Any:
+        """One Sunday check: the lock, the facts, the send."""
+        local_now = datetime.now(zone)
+        publish_windows(local_now)
+        with db.connect(db_settings) as conn:
+            store = db.DbStateStore(conn, settings=db_settings)
+            result = weekly_run.weekly(
+                conn=conn,
+                weekly=weekly,
+                metrics=metrics,
+                now=local_now,
+                store=store,
+                allow_llm=True,
+            )
+            # Read the week's row back rather than trusting this process's memory: a
+            # `weekly --force` in another container sends too, and the window-start
+            # gauge must follow it or the rule fires at 21:15 on a week that was sent.
+            row = db.read_weekly_row(conn, result.week_start) if result.week_start else None
+            if row is not None and row.sent_at is not None:
+                last_weekly["epoch"] = row.sent_at.timestamp()
+                publish_windows(local_now)
+            return result
+
+    def note_weekly(outcome: Any) -> None:
+        if getattr(outcome, "action", None) in ("sent", "already_sent"):
+            last_weekly["epoch"] = last_weekly["epoch"] or datetime.now(zone).timestamp()
+            publish_windows(datetime.now(zone))
+        persist_counters()
+
+    def note_weekly_skipped(count: int) -> None:
+        for _ in range(max(0, count)):
+            metrics.count_weekly_check("skipped_overrun")
         persist_counters()
 
     def note_morning_skipped(count: int) -> None:
@@ -670,6 +769,19 @@ def _run_serve(args: argparse.Namespace) -> int:
     morning = morning_job if briefing.can_send else None
     if morning is None:
         log.warning("serve: HA_TOKEN is not set, so the morning briefing is disabled")
+    weekly_track = (
+        Track(
+            name="weekly",
+            next_due=lambda now: next_weekly_check(now, weekly_schedule),
+            job=weekly_job,
+            on_outcome=note_weekly,
+            on_skipped=note_weekly_skipped,
+        )
+        if weekly.can_send
+        else None
+    )
+    if weekly_track is None:
+        log.warning("serve: HA_TOKEN is not set, so the weekly summary is disabled")
     try:
         metrics.start_server(settings.metrics_port)
     except OSError as exc:
@@ -710,15 +822,22 @@ def _run_serve(args: argparse.Namespace) -> int:
         settings.raw_dir,
         settings.metrics_port,
     )
-    publish_window(datetime.now(zone))
-    serve(
-        cycle=lambda: run_cycle(
+    publish_windows(datetime.now(zone))
+
+    def cycle_job() -> Any:
+        """One cycle, then re-publish both windows: they must never go stale."""
+        outcome = run_cycle(
             settings=settings,
             metrics=metrics,
             should_stop=stop.is_set,
             # A held lock means "skip this slot", not "this cycle failed".
             busy_policy=POLICY_SKIP,
-        ),
+        )
+        publish_windows(datetime.now(zone))
+        return outcome
+
+    serve(
+        cycle=cycle_job,
         clock=local_now,
         stop_event=stop,
         on_skipped=note_skips,
@@ -726,10 +845,67 @@ def _run_serve(args: argparse.Namespace) -> int:
         morning_schedule=schedule,
         on_morning=note_morning,
         on_morning_skipped=note_morning_skipped,
+        extra_tracks=(weekly_track,) if weekly_track is not None else (),
     )
     # A skipped slot and the last cycle's counters are only in memory until now.
     persist_counters()
     return 0
+
+
+def _run_weekly(args: argparse.Namespace) -> int:
+    """``collector weekly``: one explicit run of the weekly summary."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from . import db
+    from .config import WeeklySettings
+    from .runcycle import BUSY_MESSAGE
+    from .weekly import run as weekly_run
+    from .weekly.facts import week_bounds
+
+    db_settings = DbSettings.from_env()
+    try:
+        weekly = WeeklySettings.from_env()
+    except ConfigError as exc:
+        log.error("weekly: %s", one_line(exc, FATAL_ERROR_LIMIT))
+        return 1
+    if not args.dry_run and not weekly.can_send:
+        log.error("weekly: HA_TOKEN is not set, so nothing can be sent (try --dry-run)")
+        return 1
+
+    try:
+        with db.connect(db_settings) as conn:
+            zone = ZoneInfo(db.read_time_zone(conn))
+            now = datetime.now(zone)
+            week_start, _ = week_bounds(args.week or now.date())
+            current_week, _ = week_bounds(now.date())
+            if not args.dry_run and week_start != current_week and not args.force:
+                log.error(
+                    "weekly: the week of %s is not this week; add --force to send it "
+                    "anyway",
+                    week_start,
+                )
+                return 2
+            store = db.DbStateStore(conn, settings=db_settings)
+            if not store.try_lock():
+                log.error("weekly: %s", BUSY_MESSAGE)
+                return 1
+            try:
+                result = weekly_run.run_once(
+                    conn=conn,
+                    weekly=weekly,
+                    week_start=week_start,
+                    now=now,
+                    allow_llm=not args.no_llm,
+                    force=args.force,
+                    dry_run=args.dry_run,
+                )
+            finally:
+                store.unlock()
+    except _database_failures() as exc:
+        log.error("weekly failed: %s", one_line(exc, FATAL_ERROR_LIMIT))
+        return 1
+    return 0 if result.action in ("sent", "dry_run") else 1
 
 
 def _run_briefing(args: argparse.Namespace) -> int:
@@ -801,6 +977,8 @@ def main(argv: list[str] | None = None) -> int:
             return _run_once(args)
         if args.command == "briefing":
             return _run_briefing(args)
+        if args.command == "weekly":
+            return _run_weekly(args)
         if args.command == "backfill":
             return _run_backfill(args)
         if args.command == "serve":

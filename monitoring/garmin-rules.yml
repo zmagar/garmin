@@ -127,3 +127,28 @@ groups:
         annotations:
           summary: "No Garmin briefing for today"
           description: "Check 'docker compose logs scheduler | grep briefing' on .227: a failed HA push, a sleep record that never arrived, or a stopped scheduler."
+
+      # The week, checked the same way as the morning: two epochs the collector
+      # publishes, so PromQL never has to know a zone.
+      #
+      # Sunday 18:00 is when it should arrive and 21:15 is the last check -- 05:15
+      # UTC on Monday in PST and 04:15 UTC in PDT, an hour apart, and this
+      # expression does not change between them. The clamp in
+      # serve.weekly_window_epochs means a `weekly --force` sent early in the week
+      # still counts as this week's.
+      #
+      # The gauges move to the coming Sunday at the next hourly cycle after Monday
+      # 00:00, so a missed week fires from 21:15 until roughly then: long enough for
+      # Alertmanager's 30 s group wait, and it cannot fire early because the
+      # deadline is always in the future while the week is still running.
+      - alert: GarminWeeklyMissed
+        expr: |
+          (time() > garmin_weekly_deadline_timestamp_seconds)
+            and on()
+          (garmin_last_weekly_timestamp_seconds < garmin_weekly_window_start_timestamp_seconds)
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "No Garmin weekly summary this week"
+          description: "Check 'docker compose logs scheduler | grep weekly' on .227: a failed HA push, a week with no data, or a stopped scheduler."

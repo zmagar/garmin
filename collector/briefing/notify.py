@@ -21,12 +21,20 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 
-__all__ = ["NOTIFICATION_GROUP", "NotifyResult", "build_payload", "send"]
+__all__ = [
+    "NOTIFICATION_GROUP",
+    "NotifyResult",
+    "WEEKLY_GROUP",
+    "build_payload",
+    "send",
+]
 
 log = logging.getLogger("collector.briefing.notify")
 
 #: The thread both platforms group the briefing under.
 NOTIFICATION_GROUP = "garmin-briefing"
+#: The thread the Sunday weekly summary is grouped under.
+WEEKLY_GROUP = "garmin-weekly"
 
 #: Statuses worth one immediate retry: a 5xx or a dropped connection can be a blip;
 #: a 4xx will fail again in the same millisecond.
@@ -42,15 +50,21 @@ class NotifyResult:
     error: str | None = None
 
 
-def build_payload(*, title: str, body: str, dashboard_url: str) -> dict:
+def build_payload(
+    *,
+    title: str,
+    body: str,
+    dashboard_url: str,
+    group: str = NOTIFICATION_GROUP,
+) -> dict:
     """The JSON body Home Assistant's notify service expects."""
     return {
         "title": title,
         "message": body,
         "data": {
             "url": dashboard_url,
-            "group": NOTIFICATION_GROUP,
-            "push": {"thread-id": NOTIFICATION_GROUP},
+            "group": group,
+            "push": {"thread-id": group},
         },
     }
 
@@ -80,12 +94,15 @@ def send(
     dashboard_url: str,
     timeout_s: float = 20.0,
     attempts: int = 2,
+    group: str = NOTIFICATION_GROUP,
 ) -> NotifyResult:
     """Push one notification. Returns a result; never raises for a remote failure."""
     if not token:
         return NotifyResult(False, error="no token")
     url = f"{ha_url}/api/services/{service.strip('/')}"
-    payload = build_payload(title=title, body=body, dashboard_url=dashboard_url)
+    payload = build_payload(
+        title=title, body=body, dashboard_url=dashboard_url, group=group
+    )
     log.debug("notify: %s title=%r body=%r", url, title, body)
 
     last = NotifyResult(False, error="conn")

@@ -30,6 +30,7 @@ __all__ = [
     "STAGE_STATE",
     "STAGE_SYNC",
     "STAGES",
+    "WEEKLY_CHECK_RESULTS",
 ]
 
 log = logging.getLogger("collector.metrics")
@@ -58,6 +59,18 @@ BRIEFING_FALLBACK_REASONS = (
 #: Label values of ``garmin_briefing_checks_total``: the 15-minute tick's outcome.
 BRIEFING_CHECK_RESULTS = (
     "waiting",
+    "sent",
+    "already_sent",
+    "gave_up",
+    "failed",
+    "skipped_busy",
+    "skipped_overrun",
+)
+
+#: Label values of ``garmin_weekly_checks_total``: the Sunday tick's outcome. The
+#: weekly summary has no "waiting" state -- a week's data is in the database by the
+#: time it is due.
+WEEKLY_CHECK_RESULTS = (
     "sent",
     "already_sent",
     "gave_up",
@@ -232,6 +245,52 @@ class Metrics:
             registry=self._registry,
         )
 
+        self._last_weekly = gauge(
+            "garmin_last_weekly_timestamp_seconds",
+            "When the last weekly summary was sent (epoch seconds). Restored from "
+            "weekly_log, because a label-less Gauge reads 0 until it is set and 0 "
+            "would fire GarminWeeklyMissed after every restart.",
+            registry=self._registry,
+        )
+        self._weekly_window_start = gauge(
+            "garmin_weekly_window_start_timestamp_seconds",
+            "This Sunday's 18:00 local, as epoch seconds. The weekly-missed rule "
+            "compares the last send against this, so PromQL never has to know a "
+            "time zone.",
+            registry=self._registry,
+        )
+        self._weekly_deadline = gauge(
+            "garmin_weekly_deadline_timestamp_seconds",
+            "This Sunday's 21:15 local, as epoch seconds: the deadline the "
+            "missed-weekly rule counts from. 05:15 UTC Monday in PST, 04:15 UTC in "
+            "PDT.",
+            registry=self._registry,
+        )
+        self._weeklies_sent = counter(
+            "garmin_weeklies_sent",
+            "Weekly summaries sent, by the text that was sent.",
+            ["source"],
+            registry=self._registry,
+        )
+        self._weekly_fallbacks = counter(
+            "garmin_weekly_llm_fallbacks",
+            "Weekly model replies thrown away in favour of the template, by reason.",
+            ["reason"],
+            registry=self._registry,
+        )
+        self._weekly_llm_duration = gauge(
+            "garmin_weekly_llm_duration_seconds",
+            "How long the last weekly Ollama call took, in seconds.",
+            registry=self._registry,
+        )
+        self._weekly_checks = counter(
+            "garmin_weekly_checks",
+            "Weekly checks run, by outcome. Not persisted: it is a liveness signal "
+            "for this process, so a restart correctly starts a new week.",
+            ["result"],
+            registry=self._registry,
+        )
+
         self._mirrors: dict[str, int] = {name: 0 for name in _COUNTER_KEYS}
 
     # -- recording ---------------------------------------------------------
@@ -303,6 +362,30 @@ class Metrics:
             raise ValueError(f"unknown briefing check result {result!r}")
         self._briefing_checks.labels(result=result).inc()
 
+    def set_weekly_window(self, *, start_epoch: float, deadline_epoch: float) -> None:
+        """Publish this week's window: the 18:00 that opens it and the 21:15 deadline."""
+        self._weekly_window_start.set(start_epoch)
+        self._weekly_deadline.set(deadline_epoch)
+
+    def record_weekly_sent(self, source: str, epoch: float) -> None:
+        if source not in BRIEFING_SOURCES:
+            raise ValueError(f"unknown weekly source {source!r}")
+        self._weeklies_sent.labels(source=source).inc()
+        self._last_weekly.set(epoch)
+
+    def count_weekly_fallback(self, reason: str) -> None:
+        if reason not in BRIEFING_FALLBACK_REASONS:
+            raise ValueError(f"unknown weekly fallback reason {reason!r}")
+        self._weekly_fallbacks.labels(reason=reason).inc()
+
+    def record_weekly_llm_duration(self, seconds: float) -> None:
+        self._weekly_llm_duration.set(max(0.0, seconds))
+
+    def count_weekly_check(self, result: str) -> None:
+        if result not in WEEKLY_CHECK_RESULTS:
+            raise ValueError(f"unknown weekly check result {result!r}")
+        self._weekly_checks.labels(result=result).inc()
+
     # -- persistence -------------------------------------------------------
 
     def snapshot(self) -> dict[str, int]:
@@ -357,6 +440,29 @@ class Metrics:
         llm_ms = getattr(metrics, "last_llm_ms", None)
         if llm_ms is not None:
             self._briefing_llm_duration.set(max(0.0, int(llm_ms) / 1000.0))
+
+    def restore_weekly(self, metrics: Any) -> None:
+        """Re-apply the weekly numbers after a restart, from ``weekly_log``.
+
+        The same reasoning as :meth:`restore_briefing`: the log is the counter, so
+        ``count(*) where status='sent'`` is what this process would have counted.
+        """
+        if metrics is None:
+            return
+        for source, count in getattr(metrics, "sent_by_source", {}).items():
+            if source in BRIEFING_SOURCES and count:
+                self._weeklies_sent.labels(source=source).inc(int(count))
+        for reason, count in getattr(metrics, "fallbacks_by_reason", {}).items():
+            if reason in BRIEFING_FALLBACK_REASONS and count:
+                self._weekly_fallbacks.labels(reason=reason).inc(int(count))
+        last_sent = getattr(metrics, "last_sent_at", None)
+        if last_sent is not None:
+            if last_sent.tzinfo is None:
+                last_sent = last_sent.replace(tzinfo=timezone.utc)
+            self._last_weekly.set(last_sent.timestamp())
+        llm_ms = getattr(metrics, "last_llm_ms", None)
+        if llm_ms is not None:
+            self._weekly_llm_duration.set(max(0.0, int(llm_ms) / 1000.0))
 
     def _add(self, key: str, metric: Any, stored: int | None) -> None:
         value = int(stored or 0)

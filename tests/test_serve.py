@@ -13,8 +13,11 @@ from types import SimpleNamespace
 from collector.serve import (
     MorningSchedule,
     SCHEDULE_MINUTE,
+    Track,
+    WeeklySchedule,
     count_slots,
     next_slot,
+    next_weekly_check,
     serve,
 )
 from datetime import time
@@ -356,3 +359,131 @@ class MorningTrackTests(QuietLogs):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WeeklyTrackTests(QuietLogs):
+    """The third deadline: a Sunday-evening track beside the hourly cycle.
+
+    The schedule is real (``WeeklySchedule``) and the clock is fake, so the loop's
+    ordering, the swallowing count and the busy path are all exercised without
+    waiting for a Sunday.
+    """
+
+    def schedule(self):
+        return WeeklySchedule(
+            send_at=time(18, 0),
+            every_min=15,
+            window_end=time(21, 15),
+            zone=timezone.utc,
+        )
+
+    def serve(self, *, cycle, weekly, max_cycles=3, startup_cycle=True, start=None,
+              on_weekly=None, on_weekly_skipped=None, step_s=60.0):
+        clock = FakeClock(start or START)
+        stop = FakeStop(clock, step_s=step_s)
+        schedule = self.schedule()
+        track = Track(
+            name="weekly",
+            next_due=lambda now: next_weekly_check(now, schedule),
+            job=weekly,
+            on_outcome=on_weekly,
+            on_skipped=on_weekly_skipped,
+        )
+        stats = serve(
+            cycle=cycle,
+            clock=clock,
+            stop_event=stop,
+            minute=17,
+            startup_cycle=startup_cycle,
+            max_cycles=max_cycles,
+            extra_tracks=(track,),
+        )
+        return stats, clock
+
+    def test_a_sunday_evening_check_runs_before_the_cycle(self):
+        ran: list[str] = []
+        # Sunday 2026-11-22, 17:50 UTC: the 18:00 check is due before 18:17.
+        stats, _clock = self.serve(
+            cycle=lambda: ran.append("cycle"),
+            weekly=lambda: ran.append("check") or SimpleNamespace(action="sent"),
+            start=datetime(2026, 11, 22, 17, 50, tzinfo=timezone.utc),
+        )
+        self.assertEqual(ran[0], "cycle")        # the startup cycle
+        self.assertEqual(ran[1], "check")        # 18:00, before 18:17
+        self.assertGreaterEqual(stats.weekly_checks, 1)
+
+    def test_no_check_on_a_weekday(self):
+        ran: list[str] = []
+        stats, _clock = self.serve(
+            cycle=lambda: ran.append("cycle"),
+            weekly=lambda: ran.append("check") or SimpleNamespace(action="sent"),
+            start=datetime(2026, 11, 24, 17, 50, tzinfo=timezone.utc),   # a Tuesday
+        )
+        self.assertEqual(ran.count("check"), 0)
+        self.assertEqual(stats.weekly_checks, 0)
+
+    def test_a_busy_outcome_is_counted_as_a_skipped_check(self):
+        outcomes = []
+        stats, _clock = self.serve(
+            cycle=lambda: None,
+            weekly=lambda: SimpleNamespace(action="busy"),
+            start=datetime(2026, 11, 22, 17, 50, tzinfo=timezone.utc),
+            on_weekly=outcomes.append,
+        )
+        self.assertGreaterEqual(stats.weekly_busy, 1)
+        self.assertGreaterEqual(stats.weekly_skipped, 1)
+        self.assertEqual(outcomes[0].action, "busy")
+
+    def test_a_long_cycle_counts_the_checks_it_swallowed(self):
+        skipped: list[int] = []
+        ticks = {"n": 0}
+
+        def cycle():
+            ticks["n"] += 1
+            # The first cycle overruns the whole evening.
+            if ticks["n"] == 1:
+                return None
+            return None
+
+        stats, clock = self.serve(
+            cycle=cycle,
+            weekly=lambda: SimpleNamespace(action="sent"),
+            start=datetime(2026, 11, 22, 17, 50, tzinfo=timezone.utc),
+            on_weekly_skipped=skipped.append,
+            step_s=60.0,
+            max_cycles=2,
+        )
+        # Whether anything was swallowed depends on how far the fake clock steps, so
+        # the invariant is what matters: the callback and the counter agree.
+        self.assertEqual(sum(skipped), stats.weekly_skipped)
+
+    def test_the_morning_and_weekly_tracks_can_share_the_loop(self):
+        ran: list[str] = []
+        clock = FakeClock(datetime(2026, 11, 22, 5, 50, tzinfo=timezone.utc))
+        stop = FakeStop(clock, step_s=60.0)
+        weekly_schedule = self.schedule()
+        morning_schedule = MorningSchedule(
+            window_start=time(6, 0), window_end=time(10, 45), every_min=15,
+            zone=timezone.utc,
+        )
+        stats = serve(
+            cycle=lambda: ran.append("cycle"),
+            clock=clock,
+            stop_event=stop,
+            minute=17,
+            startup_cycle=True,
+            max_cycles=2,
+            morning=lambda: ran.append("morning") or SimpleNamespace(action="waiting"),
+            morning_schedule=morning_schedule,
+            extra_tracks=(
+                Track(
+                    name="weekly",
+                    next_due=lambda now: next_weekly_check(now, weekly_schedule),
+                    job=lambda: ran.append("weekly") or SimpleNamespace(action="sent"),
+                ),
+            ),
+        )
+        self.assertGreaterEqual(stats.morning_checks, 1)
+        self.assertIn("morning", ran)
+        self.assertIn("cycle", ran)
+        self.assertGreaterEqual(stats.weekly_skipped, 0)

@@ -26,6 +26,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
+from collections.abc import Sequence
 from typing import Any, Callable
 
 __all__ = [
@@ -33,13 +34,18 @@ __all__ = [
     "MorningSchedule",
     "SCHEDULE_MINUTE",
     "ServeStats",
+    "Track",
+    "WeeklySchedule",
+    "count_due",
     "count_morning_ticks",
     "count_slots",
     "count_slots_upto",
     "next_morning_check",
     "next_slot",
-    "window_epochs",
+    "next_weekly_check",
     "serve",
+    "weekly_window_epochs",
+    "window_epochs",
 ]
 
 log = logging.getLogger("collector.serve")
@@ -157,6 +163,102 @@ def next_morning_check(now: datetime, schedule: MorningSchedule) -> datetime:
     return schedule.ticks(now.date() + timedelta(days=1))[0]
 
 
+@dataclass(frozen=True)
+class WeeklySchedule:
+    """When the weekly summary checks run: Sunday, a local window, every N minutes."""
+
+    send_at: time
+    every_min: int
+    window_end: time
+    zone: Any  # tzinfo; typed loosely so this module stays importable anywhere
+
+    def ticks(self, day: "date") -> list[datetime]:
+        """Every check time on ``day`` -- empty unless it is a Sunday."""
+        if day.isoweekday() != 7:
+            return []
+        start = datetime.combine(day, self.send_at, tzinfo=self.zone)
+        end = datetime.combine(day, self.window_end, tzinfo=self.zone)
+        ticks: list[datetime] = []
+        tick = start
+        step = timedelta(minutes=self.every_min)
+        # Wall-clock steps, like the morning window: 18:00-21:15 never touches a
+        # DST transition (those are at 02:00), so both sides of the year have the
+        # same 14 ticks and only the absolute epochs move.
+        while tick <= end:
+            ticks.append(tick)
+            tick = tick + step
+        return ticks
+
+
+def next_weekly_check(now: datetime, schedule: WeeklySchedule) -> datetime:
+    """The next check strictly after ``now``: later today, else next Sunday."""
+    for tick in schedule.ticks(now.date()):
+        if tick > now:
+            return tick
+    for offset in range(1, 8):
+        ticks = schedule.ticks(now.date() + timedelta(days=offset))
+        if ticks:
+            return ticks[0]
+    raise AssertionError("a week always has a Sunday")  # pragma: no cover
+
+
+def weekly_window_epochs(
+    local_now: datetime,
+    schedule: WeeklySchedule,
+    *,
+    last_weekly: float | None = None,
+) -> tuple[float, float]:
+    """``(window start, deadline)`` of the ISO week's Sunday, as epoch seconds.
+
+    The same argument as :func:`window_epochs`: the collector knows the zone, so it
+    publishes both instants and ``GarminWeeklyMissed`` compares epoch numbers. 21:15
+    is 05:15 UTC on Monday in PST and 04:15 UTC in PDT, and the rule is identical.
+
+    Published for the week ``local_now`` belongs to. On Monday the deadline moves to
+    the *coming* Sunday, which is what makes the alert stop firing once a missed week
+    is a week old -- and it cannot fire early, because the deadline is in the future.
+
+    One clamp, as for the briefing: a summary sent before its Sunday window opened
+    (only possible with ``weekly --force``) still counts as this week's, so the start
+    is pulled back to it.
+    """
+    sunday = local_now.date() + timedelta(days=7 - local_now.isoweekday())
+    start = datetime.combine(sunday, schedule.send_at, tzinfo=schedule.zone)
+    deadline = datetime.combine(sunday, schedule.window_end, tzinfo=schedule.zone)
+    start_epoch = start.timestamp()
+    if last_weekly is not None:
+        monday = sunday - timedelta(days=6)
+        week_start = datetime.combine(monday, time(0, 0), tzinfo=schedule.zone).timestamp()
+        if week_start <= last_weekly < start_epoch:
+            start_epoch = last_weekly
+    return start_epoch, deadline.timestamp()
+
+
+def count_due(track: "Track", first: datetime, until: datetime) -> int:
+    """How many of ``track``'s ticks fall in ``(first, until]``: the swallowed ones."""
+    total = 0
+    moment = track.next_due(first)
+    while moment <= until and total < 10_000:  # the bound is a runaway guard
+        total += 1
+        moment = track.next_due(moment)
+    return total
+
+
+@dataclass(frozen=True)
+class Track:
+    """One periodic job the loop serves besides the hourly cycle.
+
+    ``next_due`` returns the next instant strictly after the argument it is given,
+    which is what lets :func:`count_due` enumerate the ticks a long job swallowed.
+    """
+
+    name: str                                   # morning | weekly
+    next_due: Callable[[datetime], datetime]
+    job: Callable[[], Any]
+    on_outcome: Callable[[Any], None] | None = None
+    on_skipped: Callable[[int], None] | None = None
+
+
 def _wait_until(
     due: datetime,
     clock: Callable[[], datetime],
@@ -183,6 +285,9 @@ class ServeStats:
     morning_checks: int = 0
     morning_skipped: int = 0
     morning_busy: int = 0
+    weekly_checks: int = 0
+    weekly_skipped: int = 0
+    weekly_busy: int = 0
 
     def line(self) -> str:
         line = (
@@ -193,6 +298,11 @@ class ServeStats:
             line += (
                 f" morning={self.morning_checks} morning_skipped={self.morning_skipped}"
                 f" morning_busy={self.morning_busy}"
+            )
+        if self.weekly_checks or self.weekly_skipped or self.weekly_busy:
+            line += (
+                f" weekly={self.weekly_checks} weekly_skipped={self.weekly_skipped}"
+                f" weekly_busy={self.weekly_busy}"
             )
         return line
 
@@ -210,14 +320,33 @@ def serve(
     morning_schedule: MorningSchedule | None = None,
     on_morning: Callable[[Any], None] | None = None,
     on_morning_skipped: Callable[[int], None] | None = None,
+    extra_tracks: Sequence[Track] = (),
 ) -> ServeStats:
-    """Run ``cycle`` at startup and hourly, and ``morning`` inside its window.
+    """Run ``cycle`` at startup and hourly, and every track inside its window.
 
-    One loop, two deadlines: whichever is due first runs, and the next one is
+    One loop, several deadlines: whichever is due first runs, and the next one is
     computed after it returns. That is the whole overlap guarantee -- a job cannot
     run while another is running, because there is only ever one.
+
+    The morning briefing arrives through ``morning=``/``morning_schedule=`` (the
+    Phase 6 signature) and becomes a :class:`Track` named ``morning``; anything else
+    -- the weekly summary -- comes in through ``extra_tracks``.
     """
     stats = ServeStats()
+
+    tracks: list[Track] = []
+    if morning is not None and morning_schedule is not None:
+        schedule = morning_schedule
+        tracks.append(
+            Track(
+                name="morning",
+                next_due=lambda now, schedule=schedule: next_morning_check(now, schedule),
+                job=morning,
+                on_outcome=on_morning,
+                on_skipped=on_morning_skipped,
+            )
+        )
+    tracks.extend(extra_tracks)
 
     if startup_cycle and not stop_event.is_set():
         _run_cycle(cycle, stats, label="startup", on_skipped=on_skipped)
@@ -227,52 +356,47 @@ def serve(
     hourly_due = next_slot(clock(), minute=minute)
     while not stop_event.is_set():
         now = clock()
-        due, kind = hourly_due, "cycle"
-        if morning is not None and morning_schedule is not None:
-            candidate = next_morning_check(now, morning_schedule)
-            if candidate < hourly_due:
-                due, kind = candidate, "morning"
+        due, chosen = hourly_due, None
+        for track in tracks:
+            candidate = track.next_due(now)
+            if candidate < due:
+                due, chosen = candidate, track
 
         if not _wait_until(due, clock, stop_event):
             break
         if stop_event.is_set():
             break
 
-        if kind == "morning":
-            _run_morning(morning, stats, due=due, on_morning=on_morning)
-        else:
+        if chosen is None:
             _run_cycle(
                 cycle, stats, label=due.strftime("%H:%M"), on_skipped=on_skipped, due=due
             )
             if max_cycles is not None and stats.cycles >= max_cycles:
                 break
+        else:
+            _run_track(chosen, stats, due=due)
 
         finished = clock()
-        # Briefing checks a long cycle ran straight through. The loop is single
-        # threaded, so they were never due: count them rather than pretend.
-        if kind == "cycle" and morning is not None and morning_schedule is not None:
-            swallowed = count_morning_ticks(due, finished, morning_schedule)
+        # Ticks of the other tracks that this job ran straight through. The job's
+        # own later ticks are not counted: it is about to see them itself.
+        for track in tracks:
+            if track is chosen:
+                continue
+            swallowed = count_due(track, due, finished)
             if swallowed:
-                stats.morning_skipped += swallowed
-                log.warning(
-                    "serve: %d briefing check(s) skipped (the cycle ran until %s)",
-                    swallowed,
-                    finished.strftime("%H:%M"),
-                )
-                if on_morning_skipped is not None:
-                    on_morning_skipped(swallowed)
+                _note_track_skipped(track, stats, swallowed, due=due, finished=finished)
 
-        # Hourly slots that came and went while this job ran. A morning check that
+        # Hourly slots that came and went while this job ran. A track check that
         # overruns :17 costs the *hourly* slot, and it is counted as one.
         missed = count_slots_upto(hourly_due, finished, minute=minute) - (
-            1 if kind == "cycle" else 0
+            1 if chosen is None else 0
         )
         if missed > 0:
             stats.skipped_slots += missed
             log.warning(
                 "serve: %d slot(s) skipped (%s at %s ran until %s)",
                 missed,
-                kind,
+                "cycle" if chosen is None else chosen.name,
                 due.strftime("%H:%M"),
                 finished.strftime("%H:%M"),
             )
@@ -284,6 +408,66 @@ def serve(
     return stats
 
 
+def _note_track_skipped(
+    track: Track,
+    stats: ServeStats,
+    count: int,
+    *,
+    due: datetime,
+    finished: datetime,
+) -> None:
+    """Log and count a track's checks that another job swallowed."""
+    log.warning(
+        "serve: %d %s check(s) skipped (the job at %s ran until %s)",
+        count,
+        _label(track),
+        due.strftime("%H:%M"),
+        finished.strftime("%H:%M"),
+    )
+    if track.name == "morning":
+        stats.morning_skipped += count
+    elif track.name == "weekly":
+        stats.weekly_skipped += count
+    if track.on_skipped is not None:
+        track.on_skipped(count)
+
+
+def _label(track: Track) -> str:
+    """How a track is named in a log line. ``morning`` is the briefing."""
+    return "briefing" if track.name == "morning" else track.name
+
+
+def _run_track(track: Track, stats: ServeStats, *, due: datetime) -> None:
+    """Run one track's job without letting an error end the scheduler."""
+    log.info("serve: %s check due (%s)", _label(track), due.strftime("%H:%M"))
+    try:
+        outcome = track.job()
+    except Exception as exc:  # pragma: no cover - the job handles its own errors
+        log.error(
+            "serve: %s check raised: %s", _label(track), " ".join(str(exc).split())[:300]
+        )
+        outcome = None
+    if track.name == "morning":
+        stats.morning_checks += 1
+    elif track.name == "weekly":
+        stats.weekly_checks += 1
+    action = getattr(outcome, "action", None)
+    if action == "busy":
+        log.warning(
+            "serve: skipped the %s %s check (another collector job holds the lock)",
+            due.strftime("%H:%M"),
+            _label(track),
+        )
+        if track.name == "morning":
+            stats.morning_busy += 1
+            stats.morning_skipped += 1
+        elif track.name == "weekly":
+            stats.weekly_busy += 1
+            stats.weekly_skipped += 1
+    if track.on_outcome is not None:
+        track.on_outcome(outcome)
+
+
 def _run_morning(
     morning: Callable[[], Any],
     stats: ServeStats,
@@ -291,24 +475,12 @@ def _run_morning(
     due: datetime,
     on_morning: Callable[[Any], None] | None = None,
 ) -> None:
-    """Run one morning check without letting an error end the scheduler."""
-    log.info("serve: morning check due (%s)", due.strftime("%H:%M"))
-    try:
-        outcome = morning()
-    except Exception as exc:  # pragma: no cover - the check handles its own errors
-        log.error("serve: morning check raised: %s", " ".join(str(exc).split())[:300])
-        outcome = None
-    stats.morning_checks += 1
-    action = getattr(outcome, "action", None)
-    if action == "busy":
-        log.warning(
-            "serve: skipped the %s briefing check (another collector job holds the lock)",
-            due.strftime("%H:%M"),
-        )
-        stats.morning_busy += 1
-        stats.morning_skipped += 1
-    if on_morning is not None:
-        on_morning(outcome)
+    """One morning check, kept for the Phase 6 call sites and tests."""
+    _run_track(
+        Track(name="morning", next_due=lambda now: due, job=morning, on_outcome=on_morning),
+        stats,
+        due=due,
+    )
 
 
 def _run_cycle(

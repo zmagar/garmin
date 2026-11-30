@@ -460,6 +460,95 @@
         "sortBy": []
       },
       "description": "The last 20 runs from runs_overview. Each row opens the run detail dashboard on that activity, over that run's own clock."
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Fitness estimate (VO₂, est.)",
+      "description": "Estimated from the ACSM running equation and %HRR ≈ %VO2R over the valid 60-second windows of each run. An estimate, not a measurement: the steady line is the 28-day median, and it is absent until three runs are in the window.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "garmin-pg"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 26
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "garmin-pg"
+          },
+          "format": "time_series",
+          "rawQuery": true,
+          "editorMode": "code",
+          "rawSql": "-- long format (time, metric, value): Grafana splits series by the metric column;\n-- a union of two differently named value columns would be ONE series named after the first\nselect (f.local_date::timestamp at time zone analysis_tz()) as time,\n       'per run (est.)'                                    as metric,\n       f.vo2max_est                                        as value\nfrom fitness_estimate f\nwhere (f.local_date::timestamp at time zone analysis_tz()) between $__timeFrom() and $__timeTo()\n  and f.vo2max_est is not null\nunion all\nselect (t.date::timestamp at time zone analysis_tz()) as time,\n       '28-day median (est.)'                         as metric,\n       t.trend_vo2max_est                             as value\nfrom fitness_trend t\nwhere (t.date::timestamp at time zone analysis_tz()) between $__timeFrom() and $__timeTo()\n  and t.trend_vo2max_est is not null\norder by 1\n"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "always",
+            "spanNulls": true,
+            "axisPlacement": "auto",
+            "axisLabel": "ml/kg/min"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "28-day median (est.)"
+            },
+            "properties": [
+              {
+                "id": "custom.showPoints",
+                "value": "never"
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 2
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "per run (est.)"
+            },
+            "properties": [
+              {
+                "id": "custom.drawStyle",
+                "value": "points"
+              },
+              {
+                "id": "custom.pointSize",
+                "value": 5
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      }
     }
   ],
   "refresh": "5m",

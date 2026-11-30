@@ -83,6 +83,14 @@ services:
       BRIEFING_LAST_ATTEMPT: ${BRIEFING_LAST_ATTEMPT:-10:30}
       BRIEFING_WINDOW_END: ${BRIEFING_WINDOW_END:-10:45}
       BRIEFING_CHECK_EVERY_MIN: ${BRIEFING_CHECK_EVERY_MIN:-15}
+      # --- Phase 7: the weekly summary (Sunday evening) ---------------------
+      # One message per ISO week, for the week that is ending. Same HA token and
+      # same Ollama as the briefing; only the clock and the tap target are new.
+      WEEKLY_DASHBOARD_URL: ${WEEKLY_DASHBOARD_URL:-http://192.168.0.244:3000/d/garmin-runs}
+      WEEKLY_SEND_AT: ${WEEKLY_SEND_AT:-18:00}
+      WEEKLY_LAST_ATTEMPT: ${WEEKLY_LAST_ATTEMPT:-21:00}
+      WEEKLY_WINDOW_END: ${WEEKLY_WINDOW_END:-21:15}
+      WEEKLY_CHECK_EVERY_MIN: ${WEEKLY_CHECK_EVERY_MIN:-15}
     volumes:
       - ./data:/data
       - ./raw:/app/raw
