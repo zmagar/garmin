@@ -1,6 +1,6 @@
 # Garmin Runs & Sleep — Build Plan for Coding Agents
 
-**Owner:** Alex · **Host:** `.227` (Debian VM, Docker) · **Status:** v8, 2026-11-27 — Phases 0–6 built; Phases 0–5 verified live (`.227` + `.244`, alerts reach the iPhone); Phase 7 built and awaiting verification
+**Owner:** Alex · **Host:** `.227` (Debian VM, Docker) · **Status:** v9, 2026-11-29 — Phases 0–7 built and verified live; the first unattended weekly summary went out Sunday 18:00:00 (attempts 1)
 
 ## Goal
 
@@ -271,7 +271,7 @@ only; `ha/garmin_alerts.yaml` is the automation that calls
 
 Later: put Grafana behind Authentik OIDC (already on the rollout list).
 
-## Phase 7 — Fitness estimate and the Sunday weekly summary — built
+## Phase 7 — Fitness estimate and the Sunday weekly summary — built, verified 2026-11-29
 
 > Design, every formula and the exact SQL: `docs/PHASE7_PLAN.md` (approved
 > 2026-11-26). Verification, batch by batch: `docs/PHASE7_VERIFY.md`.
@@ -497,6 +497,19 @@ garmin/                  # repo root → deployed to /opt/docker/garmin
   `/metrics`.
 
 ---
+
+- 2026-11-28 — **Fitness estimate on real data**: 231 of 334 runs estimated,
+  median 45.9 ml/kg/min, SD 2.9; derived HR max 181 (the single 183 on
+  2024-01-31, avg 149, is the spike the second-highest rule skips). 2023 runs
+  were mostly above 85 % HRR (avg HR 167–168) and are correctly not estimated.
+  The trend tracks easy-run efficiency (both peak mid-2025).
+- 2026-11-28 — **Grade is a least-squares slope** (`regr_slope(altitude_m,
+  distance_m)`): signed and exact on a straight ramp. A smoothed
+  first-minus-last read 1.67 % as 1.53 %.
+- 2026-11-28 — **Weekly point facts are read at `least(week_end, today)`**, the
+  guard requires each number at least once (not as often as the template
+  repeats it), and the HRV word is computed from the printed 7-day mean, not
+  last night's band ("30 ms … below 28–37" was the first real send).
 
 ## Open questions for me
 
