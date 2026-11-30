@@ -314,8 +314,9 @@ collector's published window-start and deadline epochs so PromQL never needs a z
 Between **06:00 and 10:45 local** the scheduler checks every **15 minutes**, in the
 same single-threaded loop as the `:17` cycle and under the same advisory lock:
 
-1. one Garmin request for this month's `sleep_summaries`, written over the same file
-   (`sync.refresh_sleep_summaries`), then the incremental `normalize`;
+1. two Garmin requests, this month's `sleep_summaries` and `hrv_summaries`, written
+   over the same files (`sync.refresh_sleep_summaries`), then the incremental
+   `normalize` (HRV added 2026-11-30: with sleep only, every briefing said "No HRV");
 2. if today's `sleep_daily` row has a `total_s`, or it is past 10:00, build and send;
    otherwise wait for the next tick — 19 of the 20 ticks do nothing;
 3. a failed push is retried at the next tick until 10:30; at 10:45 the day is

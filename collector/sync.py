@@ -284,7 +284,7 @@ def _decide_month(
 def refresh_sleep_summaries(
     *, client: Any, raw_dir: Path | str, day: date, today: date | None = None
 ) -> SyncStats:
-    """Re-read **this month's** sleep summaries: one request, one file.
+    """Re-read **this month's** sleep and HRV summaries: two requests, two files.
 
     This is what the 06:00-10:00 morning check runs while it waits for the watch to
     sync. Two reasons it is not a ``sync()`` call:
@@ -304,17 +304,21 @@ def refresh_sleep_summaries(
     if day > today:
         raise SyncError(f"cannot refresh sleep for {day}: it is in the future")
     span = MonthSpan(start=month_start(day), end=month_end(day), request_end=min(day, today))
-    path = raw_dir / "sleep_summaries" / span.name
     stats = SyncStats()
-    log.info("sleep refresh: %s (%s)", path.relative_to(raw_dir), span.label)
-    entries = _guarded(
-        stats,
-        f"sleep summaries {span.label}",
-        lambda: client.sleep_summaries(span.start, span.request_end),
-    )
-    if entries is MISSING:
-        return stats
-    _write_json(path, entries, stats, raw_dir, "morning check")
+    # Sleep AND HRV: the briefing sends as soon as last night's sleep lands, and HRV
+    # lives in its own month file. Refreshing only sleep meant every briefing said
+    # "No HRV" -- HRV arrived with the next :17 cycle, after the push (.227,
+    # 2026-11-27..30). Two requests per check instead of one.
+    for endpoint, fetch, label in (
+        ("sleep_summaries", lambda: client.sleep_summaries(span.start, span.request_end), "sleep summaries"),
+        ("hrv_summaries", lambda: client.hrv_summaries(span.start, span.request_end), "hrv summaries"),
+    ):
+        path = raw_dir / endpoint / span.name
+        log.info("morning refresh: %s (%s)", path.relative_to(raw_dir), span.label)
+        entries = _guarded(stats, f"{label} {span.label}", fetch)
+        if entries is MISSING:
+            continue
+        _write_json(path, entries, stats, raw_dir, "morning check")
     return stats
 
 

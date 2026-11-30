@@ -1242,3 +1242,41 @@ class StubWiringTests(QuietLogs):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MorningRefreshTests(SyncTestCase):
+    """``refresh_sleep_summaries``, the morning check's data step, run for real.
+
+    Until 2026-11-30 it fetched sleep only: the briefing went out as soon as last
+    night's sleep landed, before the :17 cycle brought HRV, so every morning push
+    said "No HRV". Nothing called this function directly.
+    """
+
+    DAY = date(2026, 11, 30)
+
+    def refresh(self, client=None):
+        from collector.sync import refresh_sleep_summaries
+
+        client = client or FakeClient()
+        raw = make_raw_dir(self)
+        stats = refresh_sleep_summaries(client=client, raw_dir=raw, day=self.DAY, today=self.DAY)
+        return client, raw, stats
+
+    def test_both_sleep_and_hrv_are_fetched_for_this_month(self):
+        client, raw, stats = self.refresh()
+        self.assertEqual(
+            client.calls,
+            [("sleep_summaries", date(2026, 11, 1), self.DAY),
+             ("hrv_summaries", date(2026, 11, 1), self.DAY)],
+        )
+        self.assertTrue((raw / "sleep_summaries" / "2026-11.json").exists())
+        self.assertTrue((raw / "hrv_summaries" / "2026-11.json").exists())
+        self.assertEqual(stats.written, 2)
+
+    def test_an_hrv_failure_still_keeps_the_sleep_file(self):
+        client = FakeClient()
+        client.errors["hrv_summaries"] = stub_api.HttpError(404, "no data yet")   # a contained 4xx
+        client, raw, stats = self.refresh(client)
+        self.assertTrue((raw / "sleep_summaries" / "2026-11.json").exists())
+        self.assertFalse((raw / "hrv_summaries" / "2026-11.json").exists())
+        self.assertEqual(stats.failed, 1)
