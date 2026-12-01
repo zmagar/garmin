@@ -307,6 +307,14 @@ def wanted(
         return [dict(zip(names, row)) for row in cur.fetchall()]
 
 
+def from_month(rows: list[dict[str, Any]], since: date | None) -> list[dict[str, Any]]:
+    """The rows whose month contains ``since`` or comes after it (all when ``None``)."""
+    if since is None:
+        return rows
+    first = since.replace(day=1)
+    return [row for row in rows if row["month"] >= first]
+
+
 def thresholds(conn: Any) -> tuple[float, int]:
     """``(retry_after_hours, recent_days)`` from ``analysis_config``."""
     with conn.cursor() as cur:
@@ -351,6 +359,7 @@ def run(
     metrics: Any = None,
     limit: int | None = None,
     max_requests: int | None = None,
+    since: date | None = None,
     should_stop: Callable[[], bool] | None = None,
     sleep: Callable[[float], None] = time.sleep,
     opener: Callable[..., Any] | None = None,
@@ -360,7 +369,7 @@ def run(
     stats = WeatherStats()
     clock = now or datetime.now(timezone.utc)
     retry_after_hours, recent_days = thresholds(conn)
-    rows = wanted(conn, limit=limit)
+    rows = from_month(wanted(conn, limit=limit), since)
     pending = plan(
         rows,
         raw_dir,

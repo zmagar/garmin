@@ -329,13 +329,19 @@ class BackfillCommandTests(WeatherCase):
     weather_hourly, because only the run cycle had the weather-only normalize pass.
     """
 
-    def backfill(self, result: "weather.WeatherStats") -> int:
-        """Run the command with a fake fetch that leaves one month file in raw/."""
+    def backfill(self, result: "weather.WeatherStats", **args) -> int:
+        """Run the command with a fake fetch that leaves one month file in raw/.
+
+        The keyword arguments the command passed to ``weather.run`` land in
+        ``self.passed``.
+        """
+        self.passed = {}
         raw_dir = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, raw_dir, True)
         first = utc(self.DAY, 9)
 
         def fake_run(**kwargs):
+            self.passed = kwargs
             path = weather.month_path(raw_dir, 37.8, -122.4, self.DAY.replace(day=1))
             path.parent.mkdir(parents=True)
             stamps = [int(first.timestamp()) + 3600 * i for i in range(2)]
@@ -351,7 +357,8 @@ class BackfillCommandTests(WeatherCase):
         env = {"PGDATABASE": self.name, "RAW_DIR": str(raw_dir)}
         with mock.patch.dict(os.environ, env), \
                 mock.patch.object(weather, "run", fake_run):
-            return cli._run_weather_backfill(argparse.Namespace(dry_run=False, limit=1))
+            options = {"dry_run": False, "limit": 1, "since": None, **args}
+            return cli._run_weather_backfill(argparse.Namespace(**options))
 
     def assert_loaded(self) -> None:
         rows = self.rows(
@@ -367,6 +374,16 @@ class BackfillCommandTests(WeatherCase):
         code = self.backfill(weather.WeatherStats(planned=1, fetched=1, requests=1))
         self.assertEqual(code, 0)
         self.assert_loaded()
+
+    def test_without_limit_the_per_cycle_cap_does_not_apply(self):
+        # Found on .227: a plain backfill stopped after 5 (the scheduler's cap).
+        self.backfill(weather.WeatherStats(), limit=None)
+        self.assertGreater(self.passed["max_requests"], 10_000)
+
+    def test_limit_and_since_reach_the_fetch(self):
+        self.backfill(weather.WeatherStats(), limit=3, since=date(2025, 6, 15))
+        self.assertEqual(self.passed["max_requests"], 3)
+        self.assertEqual(self.passed["since"], date(2025, 6, 15))
 
     def test_a_month_cached_by_an_earlier_run_is_loaded_too(self):
         # The .227 state: the month was fetched before this fix, so nothing is due.

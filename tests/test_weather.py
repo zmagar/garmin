@@ -271,6 +271,19 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(self.plan([row]), [])
 
 
+class FromMonthTests(unittest.TestCase):
+    """``--since``: whole months, from the one that contains the date."""
+
+    ROWS = [{"month": date(2025, m, 1)} for m in (4, 5, 6, 7)]
+
+    def test_none_keeps_everything(self):
+        self.assertEqual(weather.from_month(self.ROWS, None), self.ROWS)
+
+    def test_a_mid_month_date_keeps_its_own_month(self):
+        kept = weather.from_month(self.ROWS, date(2025, 6, 15))
+        self.assertEqual([row["month"].month for row in kept], [6, 7])
+
+
 class FetchTests(unittest.TestCase):
     """The real ``fetch`` against a stub server, and the file it writes."""
 

@@ -265,8 +265,9 @@ def _build_parser() -> argparse.ArgumentParser:
         help="fetch historical hourly weather for the runs already stored",
         description=(
             "Ask Open-Meteo for one month of hourly weather per rounded position the "
-            "outdoor runs cover, oldest first, spaced and budgeted like every other "
-            "outbound request. Re-running resumes for free: the work is derived from "
+            "outdoor runs cover, newest first and spaced like every other outbound "
+            "request. Unlike the scheduled cycle it is not capped per run unless "
+            "--limit says so. Re-running resumes for free: the work is derived from "
             "the database, not from a checkpoint."
         ),
     )
@@ -911,7 +912,7 @@ def _run_weather_backfill(args: argparse.Namespace) -> int:
     from . import db
     from .config import WeatherSettings
     from .runcycle import BUSY_MESSAGE
-    from .weather import plan, run as weather_run, thresholds, wanted
+    from .weather import from_month, plan, run as weather_run, thresholds, wanted
 
     db_settings = DbSettings.from_env()
     settings = WeatherSettings.from_env()
@@ -929,7 +930,7 @@ def _run_weather_backfill(args: argparse.Namespace) -> int:
                 if args.dry_run:
                     retry_after_hours, recent_days = thresholds(conn)
                     pending = plan(
-                        wanted(conn),
+                        from_month(wanted(conn), args.since),
                         raw_dir,
                         now=now,
                         today=now.date(),
@@ -951,7 +952,11 @@ def _run_weather_backfill(args: argparse.Namespace) -> int:
                     timezone_name=zone_name,
                     today=now.date(),
                     limit=None,
-                    max_requests=args.limit,
+                    # The per-cycle cap (WEATHER_MAX_REQUESTS_PER_CYCLE) is for the
+                    # scheduler; a backfill asked for by hand runs to the end unless
+                    # --limit says otherwise. Spacing still applies to every request.
+                    max_requests=args.limit if args.limit is not None else sys.maxsize,
+                    since=args.since,
                     now=now,
                 )
                 # Load the weather files, as the run cycle's second pass does: without
