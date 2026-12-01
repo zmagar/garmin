@@ -954,6 +954,27 @@ def _run_weather_backfill(args: argparse.Namespace) -> int:
                     max_requests=args.limit,
                     now=now,
                 )
+                # Load the weather files, as the run cycle's second pass does: without
+                # this a fetched month sits in raw/ until the next scheduled normalize.
+                # Always, not only after a fetch, so a month cached by an earlier run
+                # is loaded too (a few dozen small files; the upsert skips unchanged
+                # rows). Weather only, and the watermark is left alone, because this
+                # pass did not look at anything else.
+                from .normalize import run as run_normalize
+
+                loaded = run_normalize(
+                    sink=db.DbSink(conn),
+                    raw_dir=raw_dir,
+                    all_=True,
+                    only=("weather",),
+                    zone=zone,
+                )
+                print(loaded.line(), flush=True)
+                _refresh_changed(store, loaded)
+                if loaded.failed:
+                    log.error("weather-backfill: %d weather file(s) failed to load",
+                              loaded.failed)
+                    return 1
             finally:
                 store.unlock()
     except _database_failures() as exc:

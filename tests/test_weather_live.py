@@ -18,12 +18,20 @@ Checked here, one condition per test, so that deleting a condition fails somethi
 
 from __future__ import annotations
 
+import argparse
+import json
+import os
+import shutil
+import tempfile
 import unittest
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
+from unittest import mock
 from zoneinfo import ZoneInfo
 
-from collector import parse
+from collector import __main__ as cli
+from collector import parse, weather
 from collector.weekly import facts as weekly_facts
 from tests.livedb import LiveDatabaseCase, live_test
 
@@ -311,6 +319,60 @@ class ColumnTests(WeatherCase):
         row = self.rows("select lat, lon from weather_hourly limit 1")[0]
         self.assertEqual(row["lat"], 37.8)
         self.assertEqual(row["lon"], -122.4)
+
+
+@live_test
+class BackfillCommandTests(WeatherCase):
+    """``collector weather-backfill`` loads what it fetched, not just caches it.
+
+    Found on .227: one real request, a month file in raw/weather/, and an empty
+    weather_hourly, because only the run cycle had the weather-only normalize pass.
+    """
+
+    def backfill(self, result: "weather.WeatherStats") -> int:
+        """Run the command with a fake fetch that leaves one month file in raw/."""
+        raw_dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, raw_dir, True)
+        first = utc(self.DAY, 9)
+
+        def fake_run(**kwargs):
+            path = weather.month_path(raw_dir, 37.8, -122.4, self.DAY.replace(day=1))
+            path.parent.mkdir(parents=True)
+            stamps = [int(first.timestamp()) + 3600 * i for i in range(2)]
+            path.write_text(json.dumps({"hourly": {
+                "time": stamps,
+                "temperature_2m": [11.0, 12.0],
+                "dew_point_2m": [6.0, 7.0],
+                "relative_humidity_2m": [70, 72],
+                "wind_speed_10m": [4.0, 5.0],
+            }}))
+            return result
+
+        env = {"PGDATABASE": self.name, "RAW_DIR": str(raw_dir)}
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(weather, "run", fake_run):
+            return cli._run_weather_backfill(argparse.Namespace(dry_run=False, limit=1))
+
+    def assert_loaded(self) -> None:
+        rows = self.rows(
+            "select lat, lon, ts, temperature_c, dew_point_c from weather_hourly "
+            " order by ts"
+        )
+        self.assertEqual(len(rows), 2)
+        self.assertEqual((rows[0]["lat"], rows[0]["lon"]), (37.8, -122.4))
+        self.assertEqual(rows[0]["ts"], utc(self.DAY, 9))
+        self.assertAlmostEqual(rows[1]["dew_point_c"], 7.0, places=4)
+
+    def test_a_fetched_month_reaches_weather_hourly(self):
+        code = self.backfill(weather.WeatherStats(planned=1, fetched=1, requests=1))
+        self.assertEqual(code, 0)
+        self.assert_loaded()
+
+    def test_a_month_cached_by_an_earlier_run_is_loaded_too(self):
+        # The .227 state: the month was fetched before this fix, so nothing is due.
+        code = self.backfill(weather.WeatherStats(planned=0, cached=1))
+        self.assertEqual(code, 0)
+        self.assert_loaded()
 
 
 @live_test

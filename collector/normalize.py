@@ -247,13 +247,17 @@ def _read_json(path: Path) -> Any:
         return json.load(handle)
 
 
-def _files(directory: Path, suffix: str) -> list[Path]:
-    """Regular files with ``suffix``, sorted; hidden files (our atomic writes) skipped."""
+def _files(directory: Path, suffix: str, *, depth: int = 0) -> list[Path]:
+    """Regular files with ``suffix``, sorted; hidden files (our atomic writes) skipped.
+
+    ``depth`` is how many directory levels sit between ``directory`` and the files:
+    0 for the flat sources, 1 for weather (``raw/weather/<lat>_<lon>/<YYYY-MM>.json``).
+    """
     if not directory.is_dir():
         return []
     return sorted(
         path
-        for path in directory.glob(f"*{suffix}")
+        for path in directory.glob("*/" * depth + f"*{suffix}")
         if path.is_file() and not path.name.startswith(".")
     )
 
@@ -475,18 +479,18 @@ def run(
     stats = RunStats()
     selection = {"all_": all_, "since": since, "watermark": watermark}
 
-    def _group_files(directory: Path, suffix: str) -> list[Path]:
+    def _group_files(directory: Path, suffix: str, *, depth: int = 0) -> list[Path]:
         """The files of one source, or none when ``only`` excludes that pass."""
         if groups is not None and DIR_GROUPS.get(directory.name, directory.name) not in groups:
             return []
-        return _files(directory, suffix)
+        return _files(directory, suffix, depth=depth)
 
 
     # 0. Hourly weather, one file per (rounded position, month). `weather_recent` is
     #    read FIRST and `weather` second, so the archive overwrites a forecast-API
     #    value for the same hour once it catches up (migrations/012_weather.sql).
     for directory in ("weather_recent", "weather"):
-        for path in _group_files(raw_dir / directory, ".json"):
+        for path in _group_files(raw_dir / directory, ".json", depth=1):
             if _stop_requested(should_stop, stats):
                 return stats
             if not _selected(path, **selection):

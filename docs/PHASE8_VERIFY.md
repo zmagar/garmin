@@ -1,6 +1,6 @@
 # Phase 8 — verification
 
-Branch `phase-8-weather`. Run from `~/projects/garmin` on **`.227`** unless a batch says
+Branch `phase-8-weather`. Run from `/opt/docker/garmin` on **`.227`** unless a batch says
 `.244`. Everything here is unverified by the assistant (no network, no SSH, no
 Postgres, no Grafana, no phone).
 
@@ -43,11 +43,11 @@ If `with_position` is 0, neither the FIT nor the detail carries a position and
 `weather_home_lat`/`_lon` are the only source. To see what a FIT actually holds:
 
 ```bash
-docker compose run --rm collector python - <<'PY'
+docker compose run --rm -T --entrypoint python collector - <<'PY'
 from pathlib import Path
 from collector import parse
-path = sorted(Path("raw/fit").glob("*.fit"))[0]
-print(path.name, parse.fit_position(path.read_bytes()))
+for p in sorted(Path("raw/fit").glob("*.fit"))[-3:]:
+    print(p.name, parse.fit_position(p.read_bytes()))
 PY
 ```
 
