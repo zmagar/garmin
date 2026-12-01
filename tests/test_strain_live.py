@@ -63,6 +63,11 @@ class StrainViewTests(ViewsCase):
         self.assertLessEqual(row["hrv_z"], -1.4)
         self.assertTrue(row["strained"])
 
+    def test_the_hrv_threshold_is_the_one_tuned_on_real_data(self):
+        # 013: -1.4 missed the confirmed illness morning (HRV at -1.37 SD).
+        value = self.rows("select analysis_cfg('strain_hrv_z_max') as v")[0]["v"]
+        self.assertEqual(value, -1.3)
+
     def test_one_signal_alone_is_not_strain(self):
         self.assertFalse(self.row(RHR_ONLY)["strained"])
         self.assertFalse(self.row(HRV_ONLY)["strained"])

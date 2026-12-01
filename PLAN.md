@@ -1,6 +1,6 @@
 # Garmin Runs & Sleep — Build Plan for Coding Agents
 
-**Owner:** Alex · **Host:** `.227` (Debian VM, Docker) · **Status:** v9, 2026-11-29 — Phases 0–7 built and verified live; the first unattended weekly summary went out Sunday 18:00:00 (attempts 1)
+**Owner:** Alex · **Host:** `.227` (Debian VM, Docker) · **Status:** v10, 2026-12-01 — Phases 0–8 built and verified live; weather for every outdoor run, heat adjustment off (not significant in this climate)
 
 ## Goal
 
@@ -28,15 +28,16 @@ Garmin Personal API ──(hourly pull)──> collector (Python container)
                                                    │
                                       Grafana on .244 (existing) → Postgres on .227 over LAN
                                       Prometheus on .244 scrapes .227:9466/metrics
-                                      n8n + Ollama on .227 (same host) → morning briefing
-                                      (later) Home Assistant sensors
+                                      Alertmanager on .244 → Home Assistant push (alerts)
+                                      collector → Ollama on .227 → HA push (briefing, weekly)
+                                      Open-Meteo ← rounded position (0.1°), per month
 ```
 
 - **Stack location:** `/opt/docker/garmin/` on `.227`.
 - **Backups (prerequisite, added 2026-11-09):** `.227` had no scheduled backups. A `.227` copy of `backup_docker_to_nas.sh` plus a systemd timer (03:30 nightly, 7-day retention) runs first, before Phase 1. Postgres is captured by `/opt/docker/garmin/backup-pre.sh` (`pg_dump -Fc`), not by copying live data files. `raw/` is the real source of truth: the DB can be rebuilt from it with `normalize`.
-- **Why `.227`:** same host as n8n and Ollama for the briefing, and keeps load and change risk off `.244` (VRRP master, 39+ containers). The collector doesn't need the GPU, so GPU passthrough problems don't affect it.
+- **Why `.227`:** same host as Ollama for the briefing, and keeps load and change risk off `.244` (VRRP master, 39+ containers). The collector doesn't need the GPU, so GPU passthrough problems don't affect it.
 - **Language:** Python 3.12. Libraries: `garmin-connect-personal-api-python` (Garmin's official client, Apache-2.0: token caching + endpoint wrappers), `psycopg[binary]`, `fitdecode`, `prometheus-client`, `pydantic`. **No other dependencies without asking.**
-- **DB:** Postgres 16 in its own container, data in a named volume under the stack. Not shared with n8n's Postgres. Published on the LAN interface only, as **`192.168.0.227:5433`** — host port 5432 already belongs to the n8n stack, so only the host port differs; inside the container it is still 5432. Grafana connects with a read-only `grafana_ro` role.
+- **DB:** Postgres 16 in its own container, data in a named volume under the stack. Its own instance (never shared with another stack). Published on the LAN interface only, as **`192.168.0.227:5433`** — host port 5432 belonged to the n8n stack (removed 2026-11-27; the port was kept so nothing downstream changes), so only the host port differs; inside the container it is still 5432. Grafana connects with a read-only `grafana_ro` role.
 - **Secrets:** `.env` (git-ignored) holds `GARMIN_PERSONAL_API_KEY`, `PG_PASSWORD`. Never log the key or tokens.
 
 ## Ground rules for the agent
@@ -90,7 +91,7 @@ Postgres 16 in its own container plus `collector migrate` / `collector normalize
   applied_at)`. One transaction per file (file + version row commit together), so
   re-running is a no-op and a failure leaves nothing behind.
 - **Ownership:** DB and owner role are both `garmin`; the port is published on
-  `192.168.0.227:5433` only (5432 on the host is n8n's). Grafana on `.244`
+  `192.168.0.227:5433` only (5432 on the host was n8n's, removed 2026-11-27). Grafana on `.244`
   connects with the read-only
   `grafana_ro` role (`CONNECT` + `USAGE` + `SELECT`, plus default privileges for
   tables created later). Its password comes from `GRAFANA_RO_PASSWORD` at migrate
@@ -271,7 +272,7 @@ only; `ha/garmin_alerts.yaml` is the automation that calls
 
 Later: put Grafana behind Authentik OIDC (already on the rollout list).
 
-## Phase 8 — Weather context for runs — built
+## Phase 8 — Weather context for runs — built, verified 2026-12-01
 
 > Design, every formula and the exact SQL: `docs/PHASE8_PLAN.md` (approved
 > 2026-12-01). Verification, batch by batch: `docs/PHASE8_VERIFY.md`.
@@ -306,6 +307,16 @@ When the gate is off, every `*_adj` equals the observed value.
 **Where it shows up.** The Runs dashboard plots observed and adjusted series in long
 format and its recent-runs table gains `°C` and `dew °C`; the briefing appends
 `warm: 24 °C` when yesterday's run was hot; the weekly says `(heat-adjusted)`.
+
+**Result on real data (2026-12-01).** 47 months fetched for 4 positions; all 305
+outdoor runs have weather, the 29 treadmill runs say `indoor`. The raw slopes are
+**positive** (efficiency +0.0040, VO₂ +0.089 per °C dew point): summer looks *better*,
+because that is when fitness peaked. Detrended, both turn negative — the real heat
+cost — but small: **−0.13 %** of efficiency and **−0.08 %** of the VO₂ estimate per °C,
+R² about 0.01, and both 95 % CIs cross zero. So the gate is **off** (`slope not
+significant`) and every adjusted series equals the observed one. In this climate heat
+is not what moves the numbers; the fit re-runs as data arrives and will switch itself
+on if a hot summer or a trip makes the effect measurable.
 
 ## Phase 7 — Fitness estimate and the Sunday weekly summary — built, verified 2026-11-29
 
@@ -552,9 +563,21 @@ garmin/                  # repo root → deployed to /opt/docker/garmin
   resting HR, HRV and breathing move together on illness *and* on travel,
   holidays and hard efforts, and on the one confirmed illness, they arrived with the symptoms, not before.
   So `strain_daily` flags mornings with resting HR ≥ +5 over its 28-day median,
-  HRV ≤ −1.4 SD and breathing ≥ +1 over its median (about four clusters a year),
+  HRV ≤ −1.3 SD and breathing ≥ +1 over its median (about four clusters a year),
   and the briefing leads with "Strain signs: … Go easy today." Thresholds are
-  `analysis_config` rows.
+  `analysis_config` rows. The HRV threshold shipped at −1.4 and missed the
+  illness morning (−1.37 SD); it is −1.3 since 2026-11-30 (`013`), which took the
+  strained days from 18 to 20.
+
+- 2026-12-01 — **Phase 8 verified; the heat adjustment stays off.** See the result
+  under Phase 8. Four bugs only real data showed, each now with a test that fails
+  without its fix: normalize never read a weather file (it globbed
+  `raw/weather/*.json`, the files are one directory down); `weather-backfill`
+  cached but never loaded; a month fetched while still running was never fetched
+  again, so its later runs would have stayed `no data yet`; and a hand-run
+  backfill stopped at the scheduler's 5-request cap. Sen's CI was also corrected to
+  Kendall's variance with the tie term (`2n+5`, not `2n+1`; ranks over the pairs
+  that exist).
 
 ## Open questions for me
 
