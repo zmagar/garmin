@@ -43,6 +43,11 @@ VIEWS = {
     # Phase 7: the fitness estimate (materialized) and its per-day trend.
     "fitness_estimate",
     "fitness_trend",
+    # Phase 8: the weather mapping and the heat-adjusted series.
+    "per_run_weather",
+    "aerobic_efficiency_adj",
+    "fitness_estimate_adj",
+    "fitness_trend_adj",
 }
 
 #: Only the run-detail dashboard may read the run base tables
@@ -250,9 +255,11 @@ class RunsDashboardTests(unittest.TestCase):
     def panel(self, title: str) -> dict:
         return next(p for p in self.document["panels"] if p["title"] == title)
 
-    def test_the_recent_runs_table_reads_the_overview_view(self):
+    def test_the_recent_runs_table_reads_the_overview_view_and_the_weather(self):
         sql = self.panel("Recent runs")["targets"][0]["rawSql"]
-        self.assertEqual(relations(sql), {"runs_overview"})
+        # Phase 8 added a left join for the temperature and dew point columns; the run
+        # rows themselves still come from the overview view.
+        self.assertEqual(relations(sql), {"runs_overview", "per_run_weather"})
 
     def test_every_row_links_to_the_run_detail_dashboard_with_its_own_clock(self):
         defaults = self.panel("Recent runs")["fieldConfig"]["defaults"]
@@ -389,3 +396,49 @@ class MigrationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HeatSeriesTests(unittest.TestCase):
+    """The two Phase 8 panels: long format, and a gate that can hide a series."""
+
+    def panel(self, title: str) -> dict:
+        for panel in dashboards()["garmin-runs"]["panels"]:
+            if panel["title"] == title:
+                return panel
+        raise AssertionError(f"no panel {title!r}")
+
+    def test_the_efficiency_panel_plots_observed_and_adjusted_in_long_format(self):
+        sql = self.panel("Easy-run efficiency")["targets"][0]["rawSql"]
+        self.assertIn("'observed'", sql)
+        self.assertIn("'heat-adjusted'", sql)
+        # long format: three columns, (time, metric, value)
+        self.assertIn("as metric", sql)
+        self.assertIn("as value", sql)
+        self.assertIn("union all", sql)
+        self.assertIn("gate_on", sql)      # the adjusted half is conditional
+        self.assertIn("aerobic_efficiency_adj", sql)
+
+    def test_the_fitness_panel_plots_all_three_series(self):
+        sql = self.panel("Fitness estimate (VO₂, est.)")["targets"][0]["rawSql"]
+        for series in ("'per run (est.)'", "'per run, heat-adjusted (est.)'", "'28-day median'"):
+            self.assertIn(series, sql)
+        self.assertIn("fitness_estimate_adj", sql)
+        self.assertIn("fitness_trend_adj", sql)
+
+    def test_no_macro_call_is_wrapped_around_a_function(self):
+        # Grafana ends a macro argument at the first ')': every time filter here must
+        # be the bare '(expr) between $__timeFrom() and $__timeTo()' shape.
+        for title in ("Easy-run efficiency", "Fitness estimate (VO₂, est.)"):
+            sql = self.panel(title)["targets"][0]["rawSql"]
+            self.assertNotIn("$__timeFilter", sql)
+            self.assertIn("between $__timeFrom() and $__timeTo()", sql)
+
+    def test_the_recent_runs_table_shows_weather_as_rounded_text(self):
+        panel = self.panel("Recent runs")
+        sql = panel["targets"][0]["rawSql"]
+        self.assertIn('as "°C"', sql)
+        self.assertIn('as "dew °C"', sql)
+        # text, not a number: an run without weather shows an empty cell, not a 0
+        self.assertIn("to_char(round(w.temperature_c)::numeric", sql)
+        self.assertIn("to_char(round(w.dew_point_c)::numeric", sql)
+        self.assertIn("left join per_run_weather w", sql)

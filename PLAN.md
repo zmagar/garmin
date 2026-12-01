@@ -271,6 +271,42 @@ only; `ha/garmin_alerts.yaml` is the automation that calls
 
 Later: put Grafana behind Authentik OIDC (already on the rollout list).
 
+## Phase 8 — Weather context for runs — built
+
+> Design, every formula and the exact SQL: `docs/PHASE8_PLAN.md` (approved
+> 2026-12-01). Verification, batch by batch: `docs/PHASE8_VERIFY.md`.
+
+Heat and humidity raise heart rate at the same pace, so a hot month looks exactly like
+lost fitness. `migrations/012_weather.sql` stores the weather each outdoor run happened
+in and publishes **heat-adjusted** versions of the efficiency and fitness series.
+
+**Where.** The position comes from the **FIT file** first (`position_lat`/`position_long`,
+semicircles × 180/2³¹), then the detail's `summaryDTO`, then `weather_home_lat`/`_lon`
+(0 means not set). It is rounded to **one decimal degree** — about 11 km — in the
+parser, before it reaches a filename, a URL or the database, and stored as `numeric` so
+the join on rounded coordinates is exact. Treadmill runs get no weather and say
+`indoor`; a run with no position says `no position`.
+
+**The weather.** Open-Meteo, one request per (rounded position, **month**), cached at
+`raw/weather/<lat>_<lon>/<YYYY-MM>.json`. The archive lags by days, so a month it does
+not have yet is recorded `pending`, retried after `weather_retry_after_hours`, and — while
+it is recent — served from the forecast endpoint into `raw/weather_recent/`, which
+`normalize` reads **first** so the archive overwrites it once it catches up.
+`per_run_weather` maps each run onto the hours it covered, time-weighted, with a
+coverage gate.
+
+**The analysis.** Theil–Sen on **detrended** residuals: fitness and the season are
+confounded in this house (fitness peaked in summer 2025), so each run's residual is its
+value minus the median of the same metric's runs within ±30 days, excluding itself. The
+slope is corrected to 10 °C dew point, Sen's 95 % CI is published, the raw slope is
+stored beside it for comparison, and a four-condition gate (enough runs, enough spread,
+CI excludes zero, **slope negative**) decides whether the adjustment is used at all.
+When the gate is off, every `*_adj` equals the observed value.
+
+**Where it shows up.** The Runs dashboard plots observed and adjusted series in long
+format and its recent-runs table gains `°C` and `dew °C`; the briefing appends
+`warm: 24 °C` when yesterday's run was hot; the weekly says `(heat-adjusted)`.
+
 ## Phase 7 — Fitness estimate and the Sunday weekly summary — built, verified 2026-11-29
 
 > Design, every formula and the exact SQL: `docs/PHASE7_PLAN.md` (approved

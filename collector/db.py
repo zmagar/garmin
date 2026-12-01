@@ -657,6 +657,14 @@ class DbStateStore:
     def sink(self) -> DbSink:
         return DbSink(self._conn)
 
+    def connection(self) -> Any:
+        """The connection this store holds -- for a stage that needs its own queries.
+
+        ``weather`` and ``heat`` both read and write tables the store's upsert path
+        does not cover, and both must use the same locked session.
+        """
+        return self._conn
+
     def refresh_views(
         self, changed_tables: Collection[str] = (), *, force: bool = False
     ) -> dict[str, float]:

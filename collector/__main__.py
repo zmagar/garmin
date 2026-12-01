@@ -11,6 +11,9 @@
                                                      # the morning briefing
     python -m collector weekly [--week D] [--dry-run] [--no-llm] [--force]
                                                      # the Sunday weekly summary
+    python -m collector weather-backfill [--since D] [--limit N] [--dry-run]
+                                                     # fetch historical weather
+    python -m collector heat-fit [--dry-run]          # refit the heat slopes
 
 Logs go to stderr, one line per HTTP request plus one line per stored/skipped
 file. The single machine-readable summary line goes to stdout, so
@@ -257,6 +260,41 @@ def _build_parser() -> argparse.ArgumentParser:
         help="ignore the once-per-week rule (and allow sending a past week)",
     )
 
+    weather_parser = subparsers.add_parser(
+        "weather-backfill",
+        help="fetch historical hourly weather for the runs already stored",
+        description=(
+            "Ask Open-Meteo for one month of hourly weather per rounded position the "
+            "outdoor runs cover, oldest first, spaced and budgeted like every other "
+            "outbound request. Re-running resumes for free: the work is derived from "
+            "the database, not from a checkpoint."
+        ),
+    )
+    weather_parser.add_argument(
+        "--since", type=_iso_date, default=None, metavar="YYYY-MM-DD",
+        help="only months from this date on (default: all of them)",
+    )
+    weather_parser.add_argument(
+        "--limit", type=int, default=None, metavar="N",
+        help="stop after N requests",
+    )
+    weather_parser.add_argument(
+        "--dry-run", action="store_true", help="print the plan and send nothing",
+    )
+
+    heat_parser = subparsers.add_parser(
+        "heat-fit",
+        help="refit the heat slope (the numbers behind the adjusted views)",
+        description=(
+            "Recompute heat_fit from the runs in the database: Theil-Sen on detrended "
+            "residuals, Sen's 95% CI, and the honesty gate. Runs after every normalize; "
+            "this is the manual version, for a dry run and for tuning."
+        ),
+    )
+    heat_parser.add_argument(
+        "--dry-run", action="store_true", help="print the numbers, write nothing",
+    )
+
     subparsers.add_parser(
         "serve",
         help="run a cycle at startup and then hourly at :17, serving /metrics",
@@ -485,7 +523,19 @@ def _run_once(args: argparse.Namespace) -> int:
             state = store.read()
             metrics.restore(state.counters)
             metrics.restore_success(state.last_run_success_at)
-            result = run_cycle(settings=settings, metrics=metrics, store_factory=lambda: _fixed_store(store))
+            try:
+                zone_name = db.read_time_zone(conn)
+            except Exception:
+                # A fresh database, a fake connection in a test, or psycopg missing:
+                # the cycle works without a zone (epoch timestamps only), so this is
+                # not fatal and must not stop the run.
+                zone_name = None
+            result = run_cycle(
+                settings=settings,
+                metrics=metrics,
+                store_factory=lambda: _fixed_store(store),
+                zone_name=zone_name,
+            )
     except _database_failures() as exc:
         metrics.count_failure("state")
         log.error("run failed: %s", one_line(exc, FATAL_ERROR_LIMIT))
@@ -832,6 +882,7 @@ def _run_serve(args: argparse.Namespace) -> int:
             should_stop=stop.is_set,
             # A held lock means "skip this slot", not "this cycle failed".
             busy_policy=POLICY_SKIP,
+            zone_name=zone_name,
         )
         publish_windows(datetime.now(zone))
         return outcome
@@ -849,6 +900,103 @@ def _run_serve(args: argparse.Namespace) -> int:
     )
     # A skipped slot and the last cycle's counters are only in memory until now.
     persist_counters()
+    return 0
+
+
+def _run_weather_backfill(args: argparse.Namespace) -> int:
+    """``collector weather-backfill``: fetch the weather for runs already stored."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from . import db
+    from .config import WeatherSettings
+    from .runcycle import BUSY_MESSAGE
+    from .weather import plan, run as weather_run, thresholds, wanted
+
+    db_settings = DbSettings.from_env()
+    settings = WeatherSettings.from_env()
+    try:
+        with db.connect(db_settings) as conn:
+            zone_name = db.read_time_zone(conn)
+            zone = ZoneInfo(zone_name)
+            now = datetime.now(zone)
+            store = db.DbStateStore(conn, settings=db_settings)
+            if not store.try_lock():
+                log.error("weather-backfill: %s", BUSY_MESSAGE)
+                return 1
+            try:
+                raw_dir = raw_dir_from_env()
+                if args.dry_run:
+                    retry_after_hours, recent_days = thresholds(conn)
+                    pending = plan(
+                        wanted(conn),
+                        raw_dir,
+                        now=now,
+                        today=now.date(),
+                        retry_after_hours=retry_after_hours,
+                        recent_days=recent_days,
+                    )
+                    for item in pending[: args.limit or len(pending)]:
+                        print(
+                            f"would fetch {item.tier} {item.month} "
+                            f"at {item.lat:.1f},{item.lon:.1f}"
+                        )
+                    print(f"weather-backfill: planned={len(pending)} (dry run)")
+                    return 0
+                stats = weather_run(
+                    conn=conn,
+                    settings=settings,
+                    raw_dir=raw_dir,
+                    zone=zone,
+                    timezone_name=zone_name,
+                    today=now.date(),
+                    limit=None,
+                    max_requests=args.limit,
+                    now=now,
+                )
+            finally:
+                store.unlock()
+    except _database_failures() as exc:
+        log.error("weather-backfill failed: %s", one_line(exc, FATAL_ERROR_LIMIT))
+        return 1
+    print(stats.line())
+    return 0 if not stats.failed and not stats.rejected else 1
+
+
+def _run_heat_fit(args: argparse.Namespace) -> int:
+    """``collector heat-fit``: refit the heat slope, or print what is stored."""
+    from . import db
+    from .heat import compute, refit
+    from .heat import classify as heat_classify
+
+    db_settings = DbSettings.from_env()
+    try:
+        with db.connect(db_settings) as conn:
+            if args.dry_run:
+                for data in compute(conn):
+                    ok, reason = heat_classify(
+                        n_runs=int(data["n_runs"]),
+                        spread=float(data["spread"]),
+                        ci_low=float(data["ci_low"]),
+                        ci_high=float(data["ci_high"]),
+                        min_runs=float(data["min_runs"]),
+                        min_spread=float(data["min_spread"]),
+                    )
+                    print(
+                        f"{data['metric']}: n={data['n_runs']} "
+                        f"slope={float(data['slope']):+.5f} "
+                        f"ci=[{float(data['ci_low']):+.5f}, {float(data['ci_high']):+.5f}] "
+                        f"spread={float(data['spread']):.1f} "
+                        f"r2_dew={data['r2_dew_point']} r2_temp={data['r2_temperature']} "
+                        f"raw_slope={data['raw_slope']} gate={'on' if ok else 'off'} ({reason})"
+                    )
+                return 0
+            rows = refit(conn)
+    except _database_failures() as exc:
+        log.error("heat-fit failed: %s", one_line(exc, FATAL_ERROR_LIMIT))
+        return 1
+    for row in rows:
+        print(row.sentence())
     return 0
 
 
@@ -979,6 +1127,10 @@ def main(argv: list[str] | None = None) -> int:
             return _run_briefing(args)
         if args.command == "weekly":
             return _run_weekly(args)
+        if args.command == "weather-backfill":
+            return _run_weather_backfill(args)
+        if args.command == "heat-fit":
+            return _run_heat_fit(args)
         if args.command == "backfill":
             return _run_backfill(args)
         if args.command == "serve":

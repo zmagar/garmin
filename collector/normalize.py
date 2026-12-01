@@ -124,6 +124,8 @@ TABLES: Mapping[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
             "indoor",
             "start_time",
             "start_time_local",
+            "start_lat",
+            "start_lon",
             "duration_s",
             "moving_duration_s",
             "distance_m",
@@ -170,6 +172,19 @@ TABLES: Mapping[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
             "source_file",
         ),
         ("activity_id", "lap_no"),
+    ),
+    "weather_hourly": (
+        (
+            "lat",
+            "lon",
+            "ts",
+            "temperature_c",
+            "dew_point_c",
+            "humidity_pct",
+            "wind_kmh",
+            "source_file",
+        ),
+        ("lat", "lon", "ts"),
     ),
     "run_samples": (
         (
@@ -258,6 +273,45 @@ def _date_from_name(name: str) -> date | None:
         return None
 
 
+def _run_position(raw_dir: Path, activity_id: int) -> tuple[float | None, float | None] | None:
+    """The run's own position from its FIT file, when one is on disk.
+
+    The FIT comes first because it is the only file that records GPS reliably; the
+    detail's ``summaryDTO`` is the fallback, and the configured home is the view's
+    last resort. A missing or unreadable FIT is deliberately not an error here: the
+    FIT pass reports it, and the position simply comes from the detail.
+    """
+    path = raw_dir / "fit" / f"{activity_id}.fit"
+    if not path.exists():
+        return None
+    try:
+        return parse.fit_position(path.read_bytes())
+    except Exception as exc:  # fitdecode missing, or a corrupt file
+        log.debug("normalize: no position from %s (%s)", path.name, type(exc).__name__)
+        return None
+
+
+def _position_from_dir(path: Path) -> tuple[float, float] | None:
+    """``.../37.8_-122.4/2026-11.json`` -> ``(37.8, -122.4)``, or ``None``.
+
+    The directory name is the position the request was made for, so it is the only
+    place the coordinates of a weather file are recorded. A name that is not two
+    one-decimal numbers is refused rather than guessed.
+    """
+    parts = path.parent.name.split("_")
+    if len(parts) != 2:
+        return None
+    try:
+        lat, lon = float(parts[0]), float(parts[1])
+    except ValueError:
+        return None
+    if f"{lat:.1f}" != parts[0] or f"{lon:.1f}" != parts[1]:
+        return None
+    if abs(lat) > 90.0 or abs(lon) > 180.0:
+        return None
+    return lat, lon
+
+
 def _activity_id_from_name(name: str) -> int | None:
     if not name.isascii() or not name.isdecimal():
         return None
@@ -274,6 +328,23 @@ def _modified_since(path: Path, watermark: datetime | None) -> bool:
     except OSError:
         return False
     return datetime.fromtimestamp(modified, tz=timezone.utc) > watermark
+
+
+#: Which pass a raw directory belongs to, for ``normalize(only=...)``. A directory
+#: that is not listed is its own group (so a new source is never silently skipped).
+DIR_GROUPS: Mapping[str, str] = {
+    "activities": "activities",
+    "activity": "runs",
+    "fit": "runs",
+    "sleep": "sleep",
+    "sleep_summaries": "sleep",
+    "hrv_summaries": "hrv",
+    "daily_summaries": "wellness",
+    "body_battery": "wellness",
+    "stress": "wellness",
+    "weather": "weather",
+    "weather_recent": "weather",
+}
 
 
 def _selected(
@@ -382,19 +453,64 @@ def run(
     all_: bool = False,
     watermark: datetime | None = None,
     should_stop: Callable[[], bool] | None = None,
+    only: Sequence[str] | None = None,
+    zone: Any = None,
 ) -> RunStats:
-    """Load ``raw_dir`` into the database through ``sink``. Re-running is safe."""
+    """Load ``raw_dir`` into the database through ``sink``. Re-running is safe.
+
+    ``only`` restricts the pass to named groups (``"weather"`` is what the cycle's
+    second pass asks for, so the fetched files land in the same cycle without
+    re-reading the whole store). ``None`` means everything, which is the default and
+    the Phase 2 contract: nothing changes for a caller that does not ask.
+
+    ``zone`` is the tzinfo used to read a weather file whose ``hourly.time`` came back
+    as local wall-clock strings instead of epochs; it defaults to UTC because that is
+    the honest reading of a timestamp with no offset.
+    """
     raw_dir = Path(raw_dir)
     if not raw_dir.is_dir():
         raise ParseError(f"raw directory {raw_dir} does not exist")
+    groups = None if only is None else {str(name) for name in only}
+    zone = zone or timezone.utc
     stats = RunStats()
     selection = {"all_": all_, "since": since, "watermark": watermark}
+
+    def _group_files(directory: Path, suffix: str) -> list[Path]:
+        """The files of one source, or none when ``only`` excludes that pass."""
+        if groups is not None and DIR_GROUPS.get(directory.name, directory.name) not in groups:
+            return []
+        return _files(directory, suffix)
+
+
+    # 0. Hourly weather, one file per (rounded position, month). `weather_recent` is
+    #    read FIRST and `weather` second, so the archive overwrites a forecast-API
+    #    value for the same hour once it catches up (migrations/012_weather.sql).
+    for directory in ("weather_recent", "weather"):
+        for path in _group_files(raw_dir / directory, ".json"):
+            if _stop_requested(should_stop, stats):
+                return stats
+            if not _selected(path, **selection):
+                continue
+            relative = _relative(path, raw_dir)
+            position = _position_from_dir(path)
+            if position is None:
+                _fail(stats, relative, ParseError(f"{path.parent.name} is not <lat>_<lon>"))
+                continue
+            lat, lon = position
+            try:
+                rows = parse.weather_hours(
+                    _read_json(path), relative, lat=lat, lon=lon, zone=zone
+                )
+            except (OSError, ValueError) as exc:
+                _fail(stats, relative, exc)
+                continue
+            _write(sink, stats, relative, [("weather_hourly", rows)])
 
     # 1. Activity lists. Every month file is read on every run (it is the
     #    activity-id -> start date + elevation index that `runs` falls back to),
     #    but only the selected ones are written.
     index: dict[int, tuple[date | None, float | None, str]] = {}
-    for path in _files(raw_dir / "activities", ".json"):
+    for path in _group_files(raw_dir / "activities", ".json"):
         relative = _relative(path, raw_dir)
         try:
             rows = parse.activity_rows(_read_json(path), relative)
@@ -418,7 +534,7 @@ def run(
         )
 
     # 2. Run details.
-    for path in _files(raw_dir / "activity", ".json"):
+    for path in _group_files(raw_dir / "activity", ".json"):
         if _stop_requested(should_stop, stats):
             return stats
         if not _selected(path, **selection):
@@ -437,7 +553,12 @@ def run(
         entry = index.get(activity_id)
         fallback = None if entry is None else (entry[1], entry[2])
         try:
-            row = parse.run_row(detail, relative, elev_gain_fallback=fallback)
+            row = parse.run_row(
+                detail,
+                relative,
+                elev_gain_fallback=fallback,
+                fit_position=_run_position(raw_dir, activity_id),
+            )
         except (OSError, ValueError) as exc:
             _fail(stats, relative, exc)
             continue
@@ -461,7 +582,7 @@ def run(
         )
 
     # 3. FIT files: laps and 5 s samples in one transaction.
-    for path in _files(raw_dir / "fit", ".fit"):
+    for path in _group_files(raw_dir / "fit", ".fit"):
         if _stop_requested(should_stop, stats):
             return stats
         if not _selected(path, **selection):
@@ -499,7 +620,7 @@ def run(
         )
 
     # 4. Per-day sleep. These dates own their row: the summaries never touch them.
-    sleep_paths = _files(raw_dir / "sleep", ".json")
+    sleep_paths = _group_files(raw_dir / "sleep", ".json")
     per_day_dates = {
         day for day in (_date_from_name(path.stem) for path in sleep_paths) if day
     }
@@ -518,7 +639,7 @@ def run(
         _write(sink, stats, relative, [("sleep_daily", rows)])
 
     # 5. Sleep summaries, for the dates that have no per-day file.
-    for path in _files(raw_dir / "sleep_summaries", ".json"):
+    for path in _group_files(raw_dir / "sleep_summaries", ".json"):
         if not _selected(path, **selection):
             continue
         relative = _relative(path, raw_dir)
@@ -537,7 +658,7 @@ def run(
         )
 
     # 6. HRV.
-    for path in _files(raw_dir / "hrv_summaries", ".json"):
+    for path in _group_files(raw_dir / "hrv_summaries", ".json"):
         if _stop_requested(should_stop, stats):
             return stats
         if not _selected(path, **selection):
@@ -558,7 +679,7 @@ def run(
     # 7. Wellness: one month at a time, all three files read together.
     months: dict[str, dict[str, Path]] = {}
     for kind in WELLNESS_SOURCES:
-        for path in _files(raw_dir / kind, ".json"):
+        for path in _group_files(raw_dir / kind, ".json"):
             months.setdefault(path.stem, {})[kind] = path
     for month in sorted(months):
         if _stop_requested(should_stop, stats):

@@ -282,7 +282,7 @@
           "format": "time_series",
           "rawQuery": true,
           "editorMode": "code",
-          "rawSql": "select (local_date::timestamp at time zone analysis_tz()) as time,\n       m_per_min_per_bpm                          as \"this run\",\n       rolling_median_m_per_min_per_bpm           as \"28-day median\"\nfrom aerobic_efficiency\nwhere (local_date::timestamp at time zone analysis_tz()) between $__timeFrom() and $__timeTo()\norder by local_date\n"
+          "rawSql": "select (a.local_date::timestamp at time zone analysis_tz()) as time,\n       'observed'                                          as metric,\n       a.m_per_min_per_bpm                                 as value\nfrom aerobic_efficiency_adj a\nwhere (a.local_date::timestamp at time zone analysis_tz()) between $__timeFrom() and $__timeTo()\nunion all\nselect (a.local_date::timestamp at time zone analysis_tz()) as time,\n       'heat-adjusted'                                     as metric,\n       a.m_per_min_per_bpm_adj                             as value\nfrom aerobic_efficiency_adj a\nwhere (a.local_date::timestamp at time zone analysis_tz()) between $__timeFrom() and $__timeTo()\n  and a.gate_on\norder by 1"
         }
       ],
       "fieldConfig": {
@@ -325,7 +325,7 @@
           "sort": "none"
         }
       },
-      "description": "Metres per minute per heartbeat on easy runs, and its rolling median. Rising means the same pace costs less."
+      "description": "Easy runs: metres per minute per heartbeat, observed and corrected to the reference dew point with your own fitted heat slope. When the fit is not significant the two lines are identical, and heat_adjusted is false in aerobic_efficiency_adj."
     },
     {
       "id": 5,
@@ -351,7 +351,7 @@
           "format": "table",
           "rawQuery": true,
           "editorMode": "code",
-          "rawSql": "select r.activity_id,\n       to_char(r.local_date, 'Dy Mon DD')          as \"date\",\n       round(r.distance_km::numeric, 2)               as \"km\",\n       to_char(make_interval(secs => round(r.avg_pace_s_per_km)), 'FMMI:SS') as \"pace\",\n       round(r.avg_hr_bpm::numeric, 0)                as \"avg HR\",\n       round(r.activity_training_load::numeric, 0)    as \"load\",\n       round(r.drift_pct::numeric, 1)                 as \"drift %\",\n       r.indoor                                       as \"treadmill\",\n       (extract(epoch from (r.start_time_local at time zone analysis_tz())) * 1000)::bigint - 60000\n                                                      as \"from_ms\",\n       (extract(epoch from (r.start_time_local at time zone analysis_tz())) * 1000\n        + coalesce(r.moving_duration_s, 0) * 1000)::bigint + 60000\n                                                      as \"to_ms\"\nfrom runs_overview r\nwhere r.start_time_local is not null\norder by r.start_time_local desc\nlimit 20\n"
+          "rawSql": "select r.activity_id,\n       to_char(r.local_date, 'Dy Mon DD')          as \"date\",\n       round(r.distance_km::numeric, 2)               as \"km\",\n       to_char(make_interval(secs => round(r.avg_pace_s_per_km)), 'FMMI:SS') as \"pace\",\n       round(r.avg_hr_bpm::numeric, 0)                as \"avg HR\",\n       round(r.activity_training_load::numeric, 0)    as \"load\",\n       round(r.drift_pct::numeric, 1)                 as \"drift %\",\n       -- Phase 8: the weather the run happened in. Rounded to whole degrees and\n       -- rendered as text so an empty cell means \"no weather\", never a 0.\n       to_char(round(w.temperature_c)::numeric, 'FM9999') || '°' as \"°C\",\n       to_char(round(w.dew_point_c)::numeric, 'FM9999')   || '°' as \"dew °C\",\n       r.indoor                                       as \"treadmill\",\n       (extract(epoch from (r.start_time_local at time zone analysis_tz())) * 1000)::bigint - 60000\n                                                      as \"from_ms\",\n       (extract(epoch from (r.start_time_local at time zone analysis_tz())) * 1000\n        + coalesce(r.moving_duration_s, 0) * 1000)::bigint + 60000\n                                                      as \"to_ms\"\nfrom runs_overview r\n  left join per_run_weather w using (activity_id)\nwhere r.start_time_local is not null\norder by r.start_time_local desc\nlimit 20\n"
         }
       ],
       "fieldConfig": {
@@ -443,6 +443,30 @@
                 "value": true
               }
             ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "°C"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "none"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "dew °C"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "none"
+              }
+            ]
           }
         ]
       },
@@ -465,7 +489,7 @@
       "id": 6,
       "type": "timeseries",
       "title": "Fitness estimate (VO₂, est.)",
-      "description": "Estimated from the ACSM running equation and %HRR ≈ %VO2R over the valid 60-second windows of each run. An estimate, not a measurement: the steady line is the 28-day median, and it is absent until three runs are in the window.",
+      "description": "Estimated from the ACSM running equation over the valid 60-second windows of each run, plus the heat-adjusted version and the 28-day median. An estimate, not a measurement; the adjusted series only appears when the heat fit passed its gate.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "garmin-pg"
@@ -486,7 +510,7 @@
           "format": "time_series",
           "rawQuery": true,
           "editorMode": "code",
-          "rawSql": "-- long format (time, metric, value): Grafana splits series by the metric column;\n-- a union of two differently named value columns would be ONE series named after the first\nselect (f.local_date::timestamp at time zone analysis_tz()) as time,\n       'per run (est.)'                                    as metric,\n       f.vo2max_est                                        as value\nfrom fitness_estimate f\nwhere (f.local_date::timestamp at time zone analysis_tz()) between $__timeFrom() and $__timeTo()\n  and f.vo2max_est is not null\nunion all\nselect (t.date::timestamp at time zone analysis_tz()) as time,\n       '28-day median (est.)'                         as metric,\n       t.trend_vo2max_est                             as value\nfrom fitness_trend t\nwhere (t.date::timestamp at time zone analysis_tz()) between $__timeFrom() and $__timeTo()\n  and t.trend_vo2max_est is not null\norder by 1\n"
+          "rawSql": "select (f.local_date::timestamp at time zone analysis_tz()) as time,\n       'per run (est.)'                                    as metric,\n       f.vo2max_est                                        as value\nfrom fitness_estimate_adj f\nwhere (f.local_date::timestamp at time zone analysis_tz()) between $__timeFrom() and $__timeTo()\n  and f.vo2max_est is not null\nunion all\nselect (f.local_date::timestamp at time zone analysis_tz()) as time,\n       'per run, heat-adjusted (est.)'                      as metric,\n       f.vo2max_est_adj                                    as value\nfrom fitness_estimate_adj f\nwhere (f.local_date::timestamp at time zone analysis_tz()) between $__timeFrom() and $__timeTo()\n  and f.vo2max_est_adj is not null\n  and f.gate_on\nunion all\nselect (t.date::timestamp at time zone analysis_tz()) as time,\n       '28-day median'                                     as metric,\n       t.trend_vo2max_est_adj                              as value\nfrom fitness_trend_adj t\nwhere (t.date::timestamp at time zone analysis_tz()) between $__timeFrom() and $__timeTo()\n  and t.trend_vo2max_est_adj is not null\norder by 1"
         }
       ],
       "fieldConfig": {

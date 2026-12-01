@@ -1070,3 +1070,46 @@ the time-weighted averaging, the fit and the gate against a hand-computed datase
 an independent oracle, every condition above, and — with `GARMIN_TEST_PG=1` — the
 tables, the views and the adjusted series against real Postgres. I will not report
 the phase as done until those live tests pass.
+
+---
+
+## 12. Implementation notes (written after the build)
+
+Six things changed or were settled while implementing. Each is small; two were bugs.
+
+1. **Thirteen config keys, not eleven.** The detrending needs `weather_detrend_days`
+   (30) and `weather_detrend_min_runs` (5) as thresholds like any other, and adding
+   them as literals would have broken the ground rule. The verify doc and batch 1 both
+   say 13.
+2. **One request per (position, month), not per day.** Your call, and it is also what
+   the rest of the store does: `raw/weather/<lat>_<lon>/<YYYY-MM>.json` next to
+   `raw/activities/<YYYY-MM>.json`. The backfill is ~40 requests for three years, not
+   ~300.
+3. **The FIT is the position source, not a last resort.** §2.1 had it as an
+   UNCONFIRMED second choice; the FIT records `position_lat`/`position_long` for every
+   outdoor run, so `parse.fit_position` reads the first record that carries both and
+   `normalize` feeds it into `run_row`. `summaryDTO` stays as the fallback (still
+   UNCONFIRMED whether it carries a position at all) and the home coordinates as the
+   last resort. Rounding and the per-axis sanity limits live in `parse.round_position`,
+   so nothing unrounded exists downstream.
+4. **Detrending, and what it costs.** The residuals are `y − median(same metric within
+   ±30 days, excluding the run)`. On the oracle fixture the estimator recovers a true
+   −0.10 slope as about −0.087: the neighbour median carries a little of the neighbours'
+   own heat signal, which attenuates the slope by roughly 10 %. That is why the tests
+   assert a 0.03 tolerance and "the interval is entirely negative" rather than "the true
+   value is inside the interval" — the honest claims, and they are pinned.
+5. **Bug: `round_position` rejected every negative longitude.** The first version
+   applied the latitude limit (±90) to both axes, so `-122.4` became `None` and every
+   run in the Americas silently lost its position. The test that caught it is
+   `test_a_swapped_pair_is_refused_rather_than_stored`; the fix is a `limit=` argument,
+   90 for latitude and 180 for longitude.
+6. **Bug: mutating a frozen dataclass, twice in one place.** `StageOutcome` is frozen
+   (the Phase 6 lesson), so merging the weather-only normalize pass into the first pass's
+   outcome is `dataclasses.replace(...)`, not assignment. Also worth knowing: the second
+   pass only runs when the fetch actually wrote a file, so a quiet cycle still normalizes
+   exactly once.
+
+Also settled in the build: the fit reads the **observed** columns and `per_run_weather`,
+never an `*_adj` view (no circularity); `heat_fit` always holds a row per metric, with
+`gate_reason = 'too few runs'` and `gate_on = false` when there is nothing to fit, so an
+absent adjustment is a recorded fact rather than a missing row.

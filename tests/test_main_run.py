@@ -27,7 +27,7 @@ class RunOnceWiringTests(unittest.TestCase):
         store.read.return_value = _State()
         seen = {}
 
-        def fake_run_cycle(*, settings, metrics, store_factory):
+        def fake_run_cycle(*, settings, metrics, store_factory, zone_name=None):
             # Exactly how run_cycle uses it: call it, then enter the result.
             with store_factory() as entered:
                 seen["store"] = entered
