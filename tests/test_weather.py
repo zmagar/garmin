@@ -213,6 +213,40 @@ class PlanTests(unittest.TestCase):
         path.write_text("{}")
         self.assertEqual(self.plan([self.row]), [])
 
+    def cached(self, **row):
+        path = weather.month_path(self.raw, 37.8, -122.4, date(2026, 11, 1))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{}")
+        return {**self.row, **row}
+
+    def test_a_month_cached_while_it_was_running_is_fetched_again(self):
+        # Fetched on Nov 2 for a Nov 1 run; a Nov 15 run must not be stuck without.
+        row = self.cached(last_outcome="fetched",
+                          last_attempt_at=datetime(2026, 11, 2, 12, tzinfo=timezone.utc))
+        wanted = self.plan([row])
+        self.assertEqual([(w.month, w.tier) for w in wanted],
+                         [(date(2026, 11, 1), weather.TIER_ARCHIVE)])
+
+    def test_that_refetch_waits_out_the_backoff(self):
+        row = self.cached(last_outcome="fetched",
+                          last_attempt_at=self.now - timedelta(hours=5))
+        self.assertEqual(self.plan([row]), [])
+
+    def test_a_month_fetched_after_it_settled_is_final(self):
+        # Nov 30 + 7 days = Dec 7; a Dec 8 fetch is the last one ever needed.
+        row = self.cached(last_outcome="fetched",
+                          last_attempt_at=datetime(2026, 12, 8, 12, tzinfo=timezone.utc))
+        later = datetime(2027, 3, 1, tzinfo=timezone.utc)
+        self.assertEqual(self.plan([row], now=later, today=later.date()), [])
+
+    def test_a_failed_refetch_after_settling_does_not_count_as_final(self):
+        # The file is from mid-month; only the failed attempt is late.
+        row = self.cached(last_outcome="failed",
+                          last_attempt_at=datetime(2026, 12, 8, 12, tzinfo=timezone.utc))
+        later = datetime(2026, 12, 9, tzinfo=timezone.utc)
+        wanted = self.plan([row], now=later, today=later.date())
+        self.assertEqual([w.tier for w in wanted], [weather.TIER_ARCHIVE])
+
     def test_a_recent_pending_month_waits_out_the_backoff(self):
         row = {**self.row, "last_outcome": "pending",
                "last_attempt_at": self.now - timedelta(hours=1)}

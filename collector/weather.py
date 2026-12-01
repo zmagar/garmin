@@ -204,6 +204,11 @@ def run_wanted(
     return "fetched"
 
 
+def _month_end(month: date) -> date:
+    """The last day of ``month`` (given as its first day)."""
+    return (month.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
+
+
 def plan(
     rows: list[dict[str, Any]],
     raw_dir: Path | str,
@@ -220,22 +225,37 @@ def plan(
     attempt failed recently (the backoff), or when its request was rejected outright.
     """
     out: list[Wanted] = []
+    backoff = timedelta(hours=retry_after_hours)
     for row in rows:
         lat, lon = float(row["lat"]), float(row["lon"])
         month = row["month"]
         tier = TIER_ARCHIVE
-        if month_path(raw_dir, lat, lon, month, TIER_ARCHIVE).exists():
-            continue
         outcome = row.get("last_outcome")
         attempted = row.get("last_attempt_at")
+        month_end = _month_end(month)
+        if month_path(raw_dir, lat, lon, month, TIER_ARCHIVE).exists():
+            # A file is final only when it was fetched once the month was over and
+            # settled (recent_days after its last day). A month fetched while still
+            # running holds hours up to that moment, so later runs in the same month
+            # would otherwise never get weather; refetch it, at most once a backoff.
+            # No log row means a file put there by hand: trusted as it is.
+            if attempted is None:
+                continue
+            settled = (
+                outcome == "fetched"
+                and (attempted.date() - month_end).days > recent_days
+            )
+            if settled or now - attempted < backoff:
+                continue
+            out.append(Wanted(lat=lat, lon=lon, month=month, tier=tier))
+            continue
         if outcome == "rejected":
             continue
         if outcome in ("pending", "failed") and attempted is not None:
-            if now - attempted < timedelta(hours=retry_after_hours):
+            if now - attempted < backoff:
                 continue
             # The archive does not have this month: take the recent tier instead,
             # but only while the month is still fresh enough for the forecast API.
-            month_end = (month.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
             if (today - month_end).days <= recent_days:
                 tier = TIER_RECENT
                 if month_path(raw_dir, lat, lon, month, TIER_RECENT).exists():
