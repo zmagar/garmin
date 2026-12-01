@@ -474,8 +474,10 @@ race and the one cool outlier that least squares would chase, it needs no
 distributional assumption, and it is the brief's own first suggestion.
 
 **Uncertainty** is **Sen's 95 % CI**, the standard companion: with `n` points and
-`N = n(n−1)/2` pairwise slopes sorted, the rank offset is
-`C = round(z · sqrt(n(n−1)(2n+1)/18))`, and the interval is between the
+the `N` pairwise slopes that exist sorted (pairs with equal dew point have no slope,
+so `N ≤ n(n−1)/2`), the rank offset is
+`C = round(z · sqrt((n(n−1)(2n+5) − Σ t(t−1)(2t+5)) / 18))` — Kendall's Var(S), with
+`t` the sizes of groups of runs sharing a dew point — and the interval is between the
 `(N−C)/2`-th and `(N+C)/2 + 1`-th ordered slopes. It is computed with
 `row_number()` in the same statement, and the interval is stored. `z` is
 `weather_fit_ci_z` (1.96) in `analysis_config`, not a literal in SQL.
@@ -624,7 +626,7 @@ ranked as (
       from pairs
 ),
 bounds as (
-    -- Sen's CI: C = z * sqrt(n(n-1)(2n+1)/18) over the POINTS, not the pairs;
+    -- Sen's CI: C = z * sqrt((n(n-1)(2n+5) - sum t(t-1)(2t+5)) / 18) over the POINTS;
     -- the two ranks are clamped into [1, n_pairs] so a tiny history cannot index
     -- off the end.
     select r2.metric, k.n_pairs,
@@ -634,7 +636,7 @@ bounds as (
       cross join lateral (
           select count(*) as n_pairs,
                  round(analysis_cfg('weather_fit_ci_z')
-                       * sqrt(r2.n * (r2.n - 1) * (2 * r2.n + 1) / 18.0))::int as c
+                       * sqrt((r2.n * (r2.n - 1) * (2 * r2.n + 5) - r2.ties) / 18.0))::int as c
             from pairs p where p.metric = r2.metric
       ) k
 ),

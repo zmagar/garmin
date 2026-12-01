@@ -20,6 +20,7 @@ from __future__ import annotations
 import random
 import statistics
 import unittest
+from collections import Counter
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from zoneinfo import ZoneInfo
@@ -79,7 +80,10 @@ def oracle_fit(points, *, ci_z: float = 1.96):
     n = len(points)
     n_pairs = len(slopes)
     slope = statistics.median(slopes)
-    offset = int(round(ci_z * (n * (n - 1) * (2 * n + 1) / 18.0) ** 0.5))
+    # Kendall's Var(S) with the tie correction for equal x (pairs with equal x have no
+    # slope, so n_pairs above is already the count that exists).
+    ties = sum(t * (t - 1) * (2 * t + 5) for t in Counter(p["x"] for p in points).values())
+    offset = int(round(ci_z * ((n * (n - 1) * (2 * n + 5) - ties) / 18.0) ** 0.5))
     low_rank = max(1, (n_pairs - offset) // 2)
     high_rank = min(n_pairs, (n_pairs + offset) // 2 + 1)
     intercept = statistics.median(p["y_resid"] - slope * p["x"] for p in points)
@@ -109,13 +113,16 @@ class HeatCase(LiveDatabaseCase):
         noise: float = 0.004,
         seed: int = 12,
         dew_centre: float = 12.0,
+        dew_step: float = 0.1,
     ) -> list[dict]:
         """``runs`` easy runs, one every ~4 days, returning the expected points."""
         random.seed(seed)
         points = []
         for index in range(runs):
             day = self.START + timedelta(days=4 * index)
-            dew = dew_centre + random.uniform(-dew_spread, dew_spread)
+            # Open-Meteo reports 0.1 °C; weather_hourly is real, so match the API.
+            raw_dew = dew_centre + random.uniform(-dew_spread, dew_spread)
+            dew = round(round(raw_dew / dew_step) * dew_step, 1)
             y = (
                 BASE
                 + season_per_day * (day - self.START).days
@@ -174,6 +181,17 @@ class OracleTests(HeatCase):
         self.assertAlmostEqual(float(row["ci_low"]), expected["ci_low"], places=6)
         self.assertAlmostEqual(float(row["ci_high"]), expected["ci_high"], places=6)
         self.assertAlmostEqual(float(row["intercept"]), expected["intercept"], places=6)
+
+    def test_the_interval_matches_the_oracle_when_dew_points_tie(self):
+        # Whole-degree dew points: many runs share an x. Pairs with equal x have no
+        # slope, and Var(S) loses sum t(t-1)(2t+5)/18; both change the interval ranks.
+        points = self.generate(dew_step=1.0)
+        expected = oracle_fit(oracle_detrend(points))
+        self.assertLess(expected["n_pairs"], expected["n"] * (expected["n"] - 1) // 2)
+        row = self.fit()
+        self.assertAlmostEqual(float(row["slope"]), expected["slope"], places=6)
+        self.assertAlmostEqual(float(row["ci_low"]), expected["ci_low"], places=6)
+        self.assertAlmostEqual(float(row["ci_high"]), expected["ci_high"], places=6)
 
     def test_the_published_interval_is_entirely_negative(self):
         # The honest statistical claim: the interval excludes zero and every value in
@@ -252,7 +270,7 @@ class GateConditionTests(HeatCase):
 
     def test_a_positive_slope_switches_the_adjustment_off(self):
         # Heat that RAISES efficiency: significant, positive, and not a heat effect.
-        self.generate(runs=80, slope=+TRUE_SLOPE)
+        self.generate(runs=80, slope=-TRUE_SLOPE)  # TRUE_SLOPE is negative
         row = self.fit()
         self.assertFalse(row["gate_on"])
         self.assertEqual(row["gate_reason"], "slope not negative")

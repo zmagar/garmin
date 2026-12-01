@@ -169,7 +169,7 @@ comment on table heat_fit is
     'Phase 7 estimate). Rewritten by `collector heat-fit`, which runs after every '
     'normalize; nothing else writes it and no threshold lives in code.';
 comment on column heat_fit.predictor is
-    'Always dew_point_c (decided 2026-12-01). temperature_c is still fitted, but only '
+    'Always dew_point_c (decided 2026-11-30). temperature_c is still fitted, but only '
     'so r2_temperature can be reported next to r2_dew_point.';
 comment on column heat_fit.slope is
     'Theil-Sen slope of DETRENDED value against dew point: units of the metric per '

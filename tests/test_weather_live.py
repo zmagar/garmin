@@ -160,9 +160,10 @@ class CoverageGateTests(WeatherCase):
         self.assertIsNone(row["weather_note"])
 
     def test_just_outside_publishes_nothing_and_says_so(self):
-        # A 90-minute run from 08:30 is covered for 30 minutes: 0.33, below 0.5.
+        # Only the 09-10 hour exists, so a 61-minute run from 09:30 (to 10:31) is
+        # covered for 30 minutes: 30/61 = 0.49, just below 0.5.
         self.add_hours(self.DAY, temperatures=[20.0], first_hour=9)
-        self.add_run(11, self.DAY, start_hour=8, start_minute=30, moving_minutes=90)
+        self.add_run(11, self.DAY, start_hour=9, start_minute=30, moving_minutes=61)
         row = self.weather(11)
         self.assertIsNone(row["temperature_c"])
         self.assertIsNone(row["dew_point_c"])
@@ -294,9 +295,22 @@ class ColumnTests(WeatherCase):
 
     def test_the_weather_columns_are_rounded_and_exact(self):
         self.add_hours(self.DAY, temperatures=[20.0])
+        # rows() turns numeric into float, so the exactness is checked in the catalog
+        # (numeric(4,1) / numeric(5,1), never a float type) and the value separately.
+        types = {
+            row["column_name"]: (row["data_type"], row["numeric_precision"],
+                                 row["numeric_scale"])
+            for row in self.rows(
+                "select column_name, data_type, numeric_precision, numeric_scale "
+                "  from information_schema.columns "
+                " where table_name = 'weather_hourly' and column_name in ('lat', 'lon')"
+            )
+        }
+        self.assertEqual(types["lat"], ("numeric", 4, 1))
+        self.assertEqual(types["lon"], ("numeric", 5, 1))
         row = self.rows("select lat, lon from weather_hourly limit 1")[0]
-        self.assertEqual(row["lat"], Decimal("37.8"))
-        self.assertEqual(row["lon"], Decimal("-122.4"))
+        self.assertEqual(row["lat"], 37.8)
+        self.assertEqual(row["lon"], -122.4)
 
 
 @live_test

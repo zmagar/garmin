@@ -90,7 +90,7 @@ detrended as (
       cross join cfg c
 ),
 fit_points as (
-    select metric, activity_id, x, y - neigh_median as y_resid
+    select metric, activity_id, x, y, y - neigh_median as y_resid
       from detrended
      where neigh_n >= (select detrend_min_runs from cfg)
 ),
@@ -118,7 +118,9 @@ ranked_raw as (
            count(*)    over (partition by metric)                 as n_pairs
       from pairs_raw
 ),
--- Sen's CI: C = z * sqrt(n(n-1)(2n+1)/18) over the POINTS, clamped into the ranks.
+-- Sen's CI: C = z * sqrt(Var S), Var S = [n(n-1)(2n+5) - sum t(t-1)(2t+5)] / 18 over
+-- the POINTS (t = sizes of groups with equal x); ranks run over the pairs that exist
+-- (pairs with equal x have no slope), clamped into 1..n_pairs.
 adj_bounds as (
     select s.metric, s.slope, k.n_pairs,
            greatest(1, ((k.n_pairs - k.c) / 2)::int)          as rn_lo,
@@ -127,13 +129,17 @@ adj_bounds as (
                    (percentile_cont(0.5) within group (order by slope))::numeric as slope
               from ranked_adj group by metric) s
       join lateral (
-          select count(*) as n,
-                 count(*) * (count(*) - 1) / 2 as n_pairs
-            from fit_points fp where fp.metric = s.metric
+          select sum(t.t) as n,
+                 sum(t.t * (t.t - 1) * (2 * t.t + 5)) as ties
+            from (select count(*) as t from fit_points fp
+                   where fp.metric = s.metric group by fp.x) t
       ) np on true
+      join lateral (
+          select count(*) as n_pairs from pairs_adj pa where pa.metric = s.metric
+      ) npp on true
       cross join lateral (
-          select np.n_pairs as n_pairs,
-                 round(c.ci_z * sqrt(np.n * (np.n - 1) * (2 * np.n + 1) / 18.0))::int as c
+          select npp.n_pairs as n_pairs,
+                 round(c.ci_z * sqrt((np.n * (np.n - 1) * (2 * np.n + 5) - np.ties) / 18.0))::int as c
             from cfg c
       ) k
 ),
@@ -154,12 +160,17 @@ raw_bounds as (
                    (percentile_cont(0.5) within group (order by slope))::numeric as slope
               from ranked_raw group by metric) s
       join lateral (
-          select count(*) as n, count(*) * (count(*) - 1) / 2 as n_pairs
-            from points pt where pt.metric = s.metric
+          select sum(t.t) as n,
+                 sum(t.t * (t.t - 1) * (2 * t.t + 5)) as ties
+            from (select count(*) as t from points fp
+                   where fp.metric = s.metric group by fp.x) t
       ) np on true
+      join lateral (
+          select count(*) as n_pairs from pairs_raw pa where pa.metric = s.metric
+      ) npp on true
       cross join lateral (
-          select np.n_pairs as n_pairs,
-                 round(c.ci_z * sqrt(np.n * (np.n - 1) * (2 * np.n + 1) / 18.0))::int as c
+          select npp.n_pairs as n_pairs,
+                 round(c.ci_z * sqrt((np.n * (np.n - 1) * (2 * np.n + 5) - np.ties) / 18.0))::int as c
             from cfg c
       ) k
 ),
@@ -186,10 +197,10 @@ summary as (
 ),
 summary_temp as (
     select p.metric,
-           power(sum(p.x_temp * p.y_resid) - sum(p.x_temp) * sum(p.y_resid) / count(*), 2)
+           power(sum(p.x_temp * (p.y - p.neigh_median)) - sum(p.x_temp) * sum((p.y - p.neigh_median)) / count(*), 2)
              / nullif((sum(p.x_temp * p.x_temp) - sum(p.x_temp)^2 / count(*))
-                    * (sum(p.y_resid * p.y_resid)
-                       - sum(p.y_resid)^2 / count(*)), 0)      as r2_temperature
+                    * (sum((p.y - p.neigh_median) * (p.y - p.neigh_median))
+                       - sum((p.y - p.neigh_median))^2 / count(*)), 0)      as r2_temperature
       from detrended p
      where p.neigh_n >= (select detrend_min_runs from cfg)
      group by p.metric
