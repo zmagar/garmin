@@ -161,8 +161,8 @@ Wait for the provider's 30 s `updateIntervalSeconds` (or restart Grafana), then 
 ## 9. The live tests, in the container
 
 ```bash
-docker compose run --rm -e GARMIN_TEST_PG=1 collector \
-  python -m unittest tests.test_weather_live tests.test_heat_oracle -v 2>&1 | tail -40
+docker compose run --rm -e GARMIN_TEST_PG=1 --entrypoint python collector \
+  -m unittest tests.test_weather_live tests.test_heat_oracle -v 2>&1 | tail -40
 ```
 
 Expect **all of them to run** (no skips): 13 in `test_heat_oracle`, 20 in

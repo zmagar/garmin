@@ -904,6 +904,16 @@ def _run_serve(args: argparse.Namespace) -> int:
     return 0
 
 
+def _fixed(value: Any, places: int, *, signed: bool = False) -> str:
+    """A numeric column for a one-line report: fixed places, ``-`` when NULL.
+
+    Postgres numeric division carries dozens of digits (an R² printed 55 of them).
+    """
+    if value is None:
+        return "-"
+    return f"{float(value):{'+' if signed else ''}.{places}f}"
+
+
 def _run_weather_backfill(args: argparse.Namespace) -> int:
     """``collector weather-backfill``: fetch the weather for runs already stored."""
     from datetime import datetime
@@ -1013,8 +1023,10 @@ def _run_heat_fit(args: argparse.Namespace) -> int:
                         f"slope={float(data['slope']):+.5f} "
                         f"ci=[{float(data['ci_low']):+.5f}, {float(data['ci_high']):+.5f}] "
                         f"spread={float(data['spread']):.1f} "
-                        f"r2_dew={data['r2_dew_point']} r2_temp={data['r2_temperature']} "
-                        f"raw_slope={data['raw_slope']} gate={'on' if ok else 'off'} ({reason})"
+                        f"r2_dew={_fixed(data['r2_dew_point'], 4)} "
+                        f"r2_temp={_fixed(data['r2_temperature'], 4)} "
+                        f"raw_slope={_fixed(data['raw_slope'], 5, signed=True)} "
+                        f"gate={'on' if ok else 'off'} ({reason})"
                     )
                 return 0
             rows = refit(conn)
