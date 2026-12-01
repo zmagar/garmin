@@ -31,6 +31,7 @@ __all__ = [
     "STAGE_SYNC",
     "STAGES",
     "WEEKLY_CHECK_RESULTS",
+    "WEATHER_OUTCOMES",
 ]
 
 log = logging.getLogger("collector.metrics")
@@ -41,6 +42,9 @@ DEFAULT_METRICS_PORT = 9466
 STAGE_SYNC = "sync"
 STAGE_NORMALIZE = "normalize"
 STAGE_STATE = "state"
+
+#: Label values of ``garmin_weather_requests_total``: one per attempt.
+WEATHER_OUTCOMES = ("fetched", "cached", "pending", "failed", "rejected")
 
 #: Label values of ``garmin_briefings_sent_total``.
 BRIEFING_SOURCES = ("template", "llm")
@@ -291,6 +295,34 @@ class Metrics:
             registry=self._registry,
         )
 
+        self._weather_requests = counter(
+            "garmin_weather_requests",
+            "Weather requests made, by what came back. pending means the archive does "
+            "not have that month yet (retried after weather_retry_after_hours).",
+            ["outcome"],
+            registry=self._registry,
+        )
+        self._weather_missing = gauge(
+            "garmin_weather_missing",
+            "Outdoor runs with no weather numbers right now (pending data, no position "
+            "or partial coverage).",
+            registry=self._registry,
+        )
+        self._heat_slope = gauge(
+            "garmin_heat_slope",
+            "The fitted heat slope per metric, in metric units per degree Celsius of "
+            "dew point (negative = heat costs). Restored from heat_fit at startup.",
+            ["metric"],
+            registry=self._registry,
+        )
+        self._heat_active = gauge(
+            "garmin_heat_adjustment_active",
+            "1 when the heat adjustment passed its gate for this metric, else 0. "
+            "Restored from heat_fit: 0 is a meaningful value, not an absent one.",
+            ["metric"],
+            registry=self._registry,
+        )
+
         self._mirrors: dict[str, int] = {name: 0 for name in _COUNTER_KEYS}
 
     # -- recording ---------------------------------------------------------
@@ -440,6 +472,41 @@ class Metrics:
         llm_ms = getattr(metrics, "last_llm_ms", None)
         if llm_ms is not None:
             self._briefing_llm_duration.set(max(0.0, int(llm_ms) / 1000.0))
+
+    def count_weather_request(self, outcome: str) -> None:
+        if outcome not in WEATHER_OUTCOMES:
+            raise ValueError(f"unknown weather outcome {outcome!r}")
+        self._weather_requests.labels(outcome=outcome).inc()
+
+    def set_weather_missing(self, count: int) -> None:
+        self._weather_missing.set(max(0, int(count)))
+
+    def set_heat(self, metric: str, *, slope: float, active: bool) -> None:
+        self._heat_slope.labels(metric=metric).set(slope)
+        self._heat_active.labels(metric=metric).set(1.0 if active else 0.0)
+
+    def restore_weather(self, counts: Any) -> None:
+        """Re-apply the weather counters from ``weather_request_log``."""
+        if counts is None:
+            return
+        for outcome, count in dict(counts).items():
+            if outcome in WEATHER_OUTCOMES and count:
+                self._weather_requests.labels(outcome=outcome).inc(int(count))
+
+    def restore_heat(self, rows: Any) -> None:
+        """Publish the slopes and gate states already stored in ``heat_fit``."""
+        if rows is None:
+            return
+        for row in rows:
+            if isinstance(row, dict):
+                self.set_heat(
+                    str(row["metric"]), slope=float(row["slope"]),
+                    active=bool(row["gate_on"]),
+                )
+            else:
+                self.set_heat(
+                    str(row.metric), slope=float(row.slope), active=bool(row.gate_on)
+                )
 
     def restore_weekly(self, metrics: Any) -> None:
         """Re-apply the weekly numbers after a restart, from ``weekly_log``.

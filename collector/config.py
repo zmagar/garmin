@@ -55,6 +55,14 @@ DEFAULT_WEEKLY_WINDOW_END = "21:15"
 DEFAULT_WEEKLY_CHECK_EVERY_MIN = 15
 DEFAULT_WEEKLY_DASHBOARD_URL = "http://192.168.0.244:3000/d/garmin-runs"
 
+#: Weather. Two endpoints: the archive is the source of record and lags, the forecast
+#: endpoint fills in the last few days so the briefing can talk about yesterday.
+DEFAULT_WEATHER_BASE_URL = "https://archive-api.open-meteo.com/v1/archive"
+DEFAULT_WEATHER_FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
+DEFAULT_WEATHER_MAX_REQUESTS = 5
+DEFAULT_WEATHER_SPACING_S = 2.0
+DEFAULT_WEATHER_TIMEOUT_S = 30.0
+
 #: Postgres defaults match the `db` service in docker-compose.yml. psycopg reads
 #: the same PG* names itself, but they are resolved here so `migrate` can print
 #: its target and so a typo fails with a message instead of a stack trace.
@@ -299,6 +307,38 @@ class BriefingSettings:
 
     def llm_seconds(self) -> float:
         return self.llm_timeout_s
+
+
+@dataclass(frozen=True)
+class WeatherSettings:
+    """Where to ask for weather, and how hard. The thresholds live in the database."""
+
+    base_url: str
+    forecast_url: str
+    max_requests: int
+    spacing_s: float
+    timeout_s: float
+
+    @classmethod
+    def from_env(cls, environ: Mapping[str, str] | None = None) -> "WeatherSettings":
+        env = os.environ if environ is None else environ
+        return cls(
+            base_url=(env.get("WEATHER_BASE_URL") or DEFAULT_WEATHER_BASE_URL).strip(),
+            forecast_url=(
+                env.get("WEATHER_FORECAST_URL") or DEFAULT_WEATHER_FORECAST_URL
+            ).strip(),
+            max_requests=_number(
+                env, "WEATHER_MAX_REQUESTS_PER_CYCLE", DEFAULT_WEATHER_MAX_REQUESTS, int,
+                minimum=0, maximum=100,
+            ),
+            spacing_s=_number(
+                env, "WEATHER_REQUEST_SPACING_S", DEFAULT_WEATHER_SPACING_S, float,
+                minimum=0.0,
+            ),
+            timeout_s=_number(
+                env, "WEATHER_TIMEOUT_S", DEFAULT_WEATHER_TIMEOUT_S, float, minimum=1.0
+            ),
+        )
 
 
 @dataclass(frozen=True)

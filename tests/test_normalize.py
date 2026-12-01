@@ -580,3 +580,45 @@ class MissingSourceTests(NormalizeTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WeatherLayoutTests(NormalizeTestCase):
+    """Weather files sit one level down: ``raw/weather/<lat>_<lon>/<YYYY-MM>.json``.
+
+    The first version globbed ``raw/weather/*.json`` and so never read one; found on
+    .227 after the first real fetch left weather_hourly empty.
+    """
+
+    HOUR = int(datetime(2026, 11, 1, 16, tzinfo=timezone.utc).timestamp())
+
+    def hours(self, temperature: float) -> dict:
+        return {"hourly": {
+            "time": [self.HOUR],
+            "temperature_2m": [temperature],
+            "dew_point_2m": [temperature - 4],
+            "relative_humidity_2m": [75],
+            "wind_speed_10m": [6.0],
+        }}
+
+    def test_a_month_file_under_its_position_directory_is_loaded(self):
+        self.tree.write("weather/47.7_-122.0/2026-11.json", self.hours(9.0))
+        stats = self.load(all_=True, only=("weather",))
+        self.assertEqual(stats.failed, 0)
+        row = self.sink.row("weather_hourly", lat=47.7, lon=-122.0)
+        self.assertEqual(row["temperature_c"], 9.0)
+        self.assertEqual(row["source_file"], "weather/47.7_-122.0/2026-11.json")
+
+    def test_the_archive_is_read_after_the_recent_tier(self):
+        self.tree.write("weather_recent/47.7_-122.0/2026-11.json", self.hours(8.0))
+        self.tree.write("weather/47.7_-122.0/2026-11.json", self.hours(9.0))
+        self.load(all_=True, only=("weather",))
+        rows = self.sink.rows("weather_hourly")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["temperature_c"], 9.0)
+
+    def test_a_file_directly_in_weather_is_not_a_month_file(self):
+        # The old flat glob's only match; it names no position, so it is ignored.
+        self.tree.write("weather/2026-11.json", self.hours(9.0))
+        stats = self.load(all_=True, only=("weather",))
+        self.assertEqual(stats.failed, 0)
+        self.assertEqual(self.sink.rows("weather_hourly"), [])

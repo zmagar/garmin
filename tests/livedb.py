@@ -43,6 +43,10 @@ TABLES_TO_CLEAR: tuple[str, ...] = (
     "normalize_state",
     "briefing_log",
     "weekly_log",
+    # Phase 8. weather_request_log too: `weather` writes it, and a leftover row would
+    # change what the planner decides in the next test.
+    "weather_hourly",
+    "weather_request_log",
 )
 
 #: The analysis thresholds back to their shipped defaults, so a test that edits

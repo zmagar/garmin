@@ -23,7 +23,7 @@ import contextlib
 import dataclasses
 import logging
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -151,6 +151,10 @@ class CycleResult:
     since: date | None = None
     sync: StageOutcome = field(default_factory=StageOutcome)
     normalize: StageOutcome | None = None
+    #: The weather fetch and its own normalize pass; contained, never fatal.
+    weather: StageOutcome | None = None
+    #: The heat refit; contained, never fatal.
+    heat: StageOutcome | None = None
     duration_s: float = 0.0
     stopped: bool = False
     busy_policy: str = POLICY_FAIL
@@ -235,6 +239,7 @@ def run_cycle(
     clock: Callable[[], datetime] | None = None,
     should_stop: Callable[[], bool] | None = None,
     busy_policy: str = POLICY_FAIL,
+    zone_name: str | None = None,
 ) -> CycleResult:
     """Do one sync + normalize cycle and record everything it did.
 
@@ -254,7 +259,7 @@ def run_cycle(
                 _cycle(store, settings=settings, metrics=metrics, result=result,
                        sync_fn=sync_fn, normalize_fn=normalize_fn,
                        client_factory=client_factory, today=started.date(),
-                       clock=clock, should_stop=should_stop)
+                       clock=clock, should_stop=should_stop, zone_name=zone_name)
         except _FATAL_ERRORS as exc:
             # Could not even reach the database: no stage ran, which is its own
             # label so the cause is visible instead of looking like a hung cycle.
@@ -290,6 +295,7 @@ def _cycle(
     today: date,
     clock: Callable[[], datetime],
     should_stop: Callable[[], bool] | None,
+    zone_name: str | None = None,
 ) -> None:
     """Steps 1-4 of a cycle, with a store that is already connected."""
     try:
@@ -317,6 +323,7 @@ def _cycle(
             today=today,
             clock=clock,
             should_stop=should_stop,
+            zone_name=zone_name,
         )
     finally:
         # Session-level locks die with the connection, but an explicit release
@@ -339,6 +346,7 @@ def _cycle_locked(
     today: date,
     clock: Callable[[], datetime],
     should_stop: Callable[[], bool] | None,
+    zone_name: str | None = None,
 ) -> None:
     """The cycle proper, with the collector lock already held."""
     if should_stop is not None and should_stop():
@@ -400,6 +408,7 @@ def _cycle_locked(
             settings=settings,
             normalize_fn=normalize_fn,
             should_stop=should_stop,
+            zone_name=zone_name,
         )
     except _FATAL_ERRORS as exc:  # pragma: no cover - _normalize_stage catches these
         result.normalize = StageOutcome(ran=True, fatal=True, error=_one_line(exc))
@@ -414,8 +423,41 @@ def _cycle_locked(
         result.stopped = True
 
     if not result.normalize.fatal:
+        # Weather, then a weather-only normalize pass so files fetched in *this*
+        # cycle reach the database before the views and the fit read them.
+        result.weather = _weather_stage(
+            store=store,
+            settings=settings,
+            today=today,
+            metrics=metrics,
+            should_stop=should_stop,
+            zone_name=zone_name,
+        )
+        # Only when something was actually written: otherwise the first pass already
+        # covered every file and a second walk would be pure cost.
+        if result.weather.ran and not result.weather.stopped and result.weather.written:
+            second = _normalize_stage(
+                store=store,
+                settings=settings,
+                normalize_fn=normalize_fn,
+                should_stop=should_stop,
+                only=("weather",),
+                zone_name=zone_name,
+            )
+            # StageOutcome is frozen (the Phase 6 lesson): build a new one rather than
+            # mutating the stage that already succeeded.
+            result.normalize = replace(
+                result.normalize,
+                changed_tables=frozenset(
+                    set(result.normalize.changed_tables) | set(second.changed_tables)
+                ),
+                written=result.normalize.written + second.written,
+                failed_files=result.normalize.failed_files + second.failed_files,
+            )
         _refresh_views(store=store, result=result)
+        result.heat = _heat_stage(store=store, metrics=metrics)
         _publish_latest_data(store=store, metrics=metrics)
+        _publish_weather_metrics(store=store, metrics=metrics)
 
     # The window only narrows when the range itself was clean: with a contained
     # failure the next cycle re-reads the same days (free for files on disk), so
@@ -475,16 +517,24 @@ def _normalize_stage(
     settings: Any,
     normalize_fn: Callable[..., Any] | None,
     should_stop: Callable[[], bool] | None,
+    only: tuple[str, ...] | None = None,
+    zone_name: str | None = None,
 ) -> StageOutcome:
     """Load whatever is in ``raw/``; incremental, so it picks up this sync's files."""
     if normalize_fn is None:
         from .normalize import run as normalize_fn
     try:
+        extra: dict[str, Any] = {}
+        if only is not None:
+            extra["only"] = only
+        if zone_name:
+            extra["zone"] = _zone(zone_name)
         stats = normalize_fn(
             sink=store.sink(),
             raw_dir=settings.raw_dir,
             watermark=store.normalize_watermark(),
             should_stop=should_stop,
+            **extra,
         )
     except _FATAL_ERRORS as exc:
         log.error("run: normalize failed: %s", _one_line(exc))
@@ -550,6 +600,82 @@ def refresh_sleep_stage(
     if not outcome.fatal:
         store.refresh_views(outcome.changed_tables)
     return outcome
+
+
+def _zone(name: str) -> Any:
+    """A tzinfo for reading weather files whose timestamps came back as local text."""
+    from zoneinfo import ZoneInfo
+
+    try:
+        return ZoneInfo(name)
+    except Exception:  # pragma: no cover - a bad zone name is a config error
+        return None
+
+
+def _weather_stage(
+    *,
+    store: Any,
+    settings: Any,
+    today: date,
+    metrics: Any,
+    should_stop: Callable[[], bool] | None,
+    zone_name: str | None,
+) -> StageOutcome:
+    """Fetch the weather that is due. Contained: pending is normal, failure is not fatal."""
+    from .config import WeatherSettings
+    from .weather import run as weather_run
+
+    try:
+        conn = store.connection()
+        stats = weather_run(
+            conn=conn,
+            settings=WeatherSettings.from_env(),
+            raw_dir=settings.raw_dir,
+            zone=_zone(zone_name or "UTC"),
+            timezone_name=zone_name or "UTC",
+            today=today,
+            metrics=metrics,
+            should_stop=should_stop,
+        )
+    except Exception as exc:  # contained on purpose: weather is enrichment
+        log.error("run: weather failed: %s", _one_line(exc))
+        return StageOutcome(ran=True, fatal=False, error=_one_line(exc))
+    return StageOutcome(
+        ran=True,
+        failed_files=stats.failed + stats.rejected,
+        requests=stats.requests,
+        written=stats.fetched,
+        stopped=bool(should_stop is not None and should_stop()),
+    )
+
+
+def _heat_stage(*, store: Any, metrics: Any) -> StageOutcome:
+    """Refit the heat slope. Contained: the previous row stays if this fails."""
+    from .heat import refit
+
+    try:
+        rows = refit(store.connection())
+    except Exception as exc:  # contained on purpose: the last good slope stays
+        log.error("run: heat fit failed: %s", _one_line(exc))
+        return StageOutcome(ran=True, fatal=False, error=_one_line(exc))
+    if metrics is not None and rows:
+        metrics.restore_heat(rows)
+    return StageOutcome(ran=True, written=len(rows))
+
+
+def _publish_weather_metrics(*, store: Any, metrics: Any) -> None:
+    """How many outdoor runs have no weather numbers right now."""
+    if metrics is None:
+        return
+    try:
+        with store.connection().cursor() as cur:
+            cur.execute(
+                "select count(*) from per_run_weather where weather_note is not null "
+                "  and weather_note <> 'indoor'"
+            )
+            metrics.set_weather_missing(int(cur.fetchone()[0]))
+    except Exception as exc:  # pragma: no cover - a metric must never break a cycle
+        log.debug("run: cannot publish the weather gauge (%s)", type(exc).__name__)
 
 
 def _refresh_views(*, store: Any, result: CycleResult) -> None:

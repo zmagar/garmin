@@ -42,12 +42,17 @@ __all__ = [
     "iso_date",
     "local_time",
     "pace_s_per_km",
+    "ROUND_POSITION_DP",
+    "SEMICIRCLE_DEGREES",
+    "fit_position",
     "parse_fit",
     "resting_hr_by_date",
+    "round_position",
     "run_row",
     "sleep_row",
     "sleep_rows_from_summaries",
     "utc_time",
+    "weather_hours",
     "wellness_rows",
 ]
 
@@ -59,6 +64,14 @@ INDOOR_TYPE_KEYS = frozenset({"treadmill_running"})
 
 #: ``run_samples`` keeps one FIT record per this many seconds.
 SAMPLE_STEP_S = 5
+
+#: A FIT position is a signed 32-bit semicircle: degrees = value * 180 / 2**31.
+SEMICIRCLE_DEGREES = 180.0 / 2**31
+
+#: Positions are stored at one decimal degree -- about 11 km -- and only ever after
+#: rounding. It happens here, in the parser, so no unrounded coordinate can reach a
+#: file name, a URL or the database.
+ROUND_POSITION_DP = 1
 
 #: FIT timestamps count seconds from 1989-12-31T00:00:00Z.
 FIT_EPOCH = datetime(1989, 12, 31, tzinfo=timezone.utc)
@@ -157,6 +170,48 @@ def fit_epoch(value: Any) -> datetime | None:
         return FIT_EPOCH + timedelta(seconds=float(number))
     except (OverflowError, ValueError):
         return None
+
+
+def round_position(value: Any, *, limit: float = 180.0) -> float | None:
+    """One decimal degree, and never negative zero.
+
+    ``round()`` rounds half to even on the binary value, which is fine for a privacy
+    grid; the ``+ 0.0`` exists because ``-0.0`` formats as ``-0.0`` and would create a
+    second directory for the same place. ``limit`` is 90 for a latitude and 180 for a
+    longitude, so a swapped pair is rejected instead of stored.
+    """
+    number = _float(value)
+    if number is None:
+        return None
+    rounded = round(number + 0.0, ROUND_POSITION_DP)
+    if abs(rounded) > limit:
+        return None
+    return 0.0 if rounded == 0 else rounded
+
+
+def semicircles_to_degrees(value: Any) -> float | None:
+    """``position_lat``/``position_long`` -> degrees. 2**31 semicircles = 180 degrees."""
+    number = _float(value)
+    if number is None:
+        return None
+    return number * SEMICIRCLE_DEGREES
+
+
+def fit_position(data: bytes) -> tuple[float | None, float | None]:
+    """The first record's position from a FIT file, in degrees (not rounded).
+
+    The FIT is the only place an outdoor run's own position is reliably recorded, so
+    it is the first source; a file whose records carry no GPS yields ``(None, None)``
+    (a treadmill run records none, which is the honest answer).
+    """
+    for name, fields in fit_frames(data):
+        if name != "record":
+            continue
+        lat = semicircles_to_degrees(fields.get("position_lat"))
+        lon = semicircles_to_degrees(fields.get("position_long"))
+        if lat is not None and lon is not None:
+            return lat, lon
+    return None, None
 
 
 def pace_s_per_km(speed_m_per_s: Any) -> float | None:
@@ -462,6 +517,7 @@ def run_row(
     source_file: str,
     *,
     elev_gain_fallback: tuple[float | None, str] | None = None,
+    fit_position: tuple[float | None, float | None] | None = None,
 ) -> dict[str, Any] | None:
     """One ``runs`` row from an activity detail document.
 
@@ -501,7 +557,20 @@ def run_row(
 
     avg_speed = _float(summary.get("averageSpeed"))
     label = summary.get("trainingEffectLabel")
+    # The run's own position, rounded here so nothing unrounded exists downstream.
+    # Order: the FIT (the only reliable record), then the detail's summaryDTO, then
+    # NULL -- the home fallback is resolved by the view, not baked in here.
+    lat = lon = None
+    if fit_position is not None and fit_position[0] is not None:
+        lat, lon = fit_position
+    else:
+        lat = _float(summary.get("startLatitude"))
+        lon = _float(summary.get("startLongitude"))
+        if lat is None or lon is None:
+            lat = lon = None
     return {
+        "start_lat": round_position(lat, limit=90.0),
+        "start_lon": round_position(lon, limit=180.0),
         "activity_id": activity_id,
         "type_key": type_key,
         "indoor": type_key.lower() in INDOOR_TYPE_KEYS,
@@ -529,6 +598,90 @@ def run_row(
         "activity_training_load": _float(summary.get("activityTrainingLoad")),
         "source_file": ",".join(source_files),
     }
+
+
+# --------------------------------------------------------------------------
+# Weather -- Open-Meteo hourly series
+# --------------------------------------------------------------------------
+
+#: The four series the weather module asks for, and the column each becomes.
+WEATHER_SERIES = {
+    "temperature_2m": "temperature_c",
+    "dew_point_2m": "dew_point_c",
+    "relative_humidity_2m": "humidity_pct",
+    "wind_speed_10m": "wind_kmh",
+}
+
+
+def weather_hours(
+    payload: Any,
+    source_file: str,
+    *,
+    lat: float,
+    lon: float,
+    zone: Any,
+) -> list[dict[str, Any]]:
+    """One row per hour for a ``weather_hourly`` upsert.
+
+    ``zone`` is the tzinfo ISO times are read in -- used only when the response
+    ignored ``timeformat=unixtime`` and sent local wall-clock strings, which is the
+    case the plan marks UNCONFIRMED, so it is handled rather than assumed away.
+
+    Returns ``[]`` for a day where every hour is null: that is the archive's "not
+    published yet", and the caller turns it into ``pending`` instead of writing a file
+    of nulls. A payload without an ``hourly`` object raises :class:`ParseError`.
+    """
+    hourly = payload.get("hourly") if isinstance(payload, Mapping) else None
+    if not isinstance(hourly, Mapping):
+        raise ParseError(f"{source_file}: no 'hourly' object in the response")
+    stamps = hourly.get("time")
+    if not isinstance(stamps, list):
+        raise ParseError(f"{source_file}: 'hourly.time' is not a list")
+
+    rows: list[dict[str, Any]] = []
+    for index, stamp in enumerate(stamps):
+        ts = _hour_instant(stamp, zone)
+        if ts is None:
+            continue
+        row: dict[str, Any] = {
+            "lat": lat,
+            "lon": lon,
+            "ts": ts,
+            "source_file": source_file,
+        }
+        present = False
+        for series, column in WEATHER_SERIES.items():
+            values = hourly.get(series)
+            value = (
+                _float(values[index])
+                if isinstance(values, list) and index < len(values)
+                else None
+            )
+            row[column] = value
+            present = present or value is not None
+        if present:
+            rows.append(row)
+    return rows
+
+
+def _hour_instant(stamp: Any, zone: Any) -> datetime | None:
+    """A ``hourly.time`` entry as an aware instant: epoch seconds or a local string."""
+    if isinstance(stamp, bool):
+        return None
+    if isinstance(stamp, (int, float)):
+        try:
+            return datetime.fromtimestamp(float(stamp), tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
+    if isinstance(stamp, str) and stamp.strip():
+        try:
+            parsed = datetime.fromisoformat(stamp.strip())
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=zone)
+        return parsed.astimezone(timezone.utc)
+    return None
 
 
 # --------------------------------------------------------------------------

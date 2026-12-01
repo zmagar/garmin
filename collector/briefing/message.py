@@ -159,10 +159,15 @@ def _run_line(facts: Facts) -> str:
     pace = fmt_pace(run.pace_s_per_km)
     base = f"Yesterday: {km} {kind}, {pace}/km" if pace else f"Yesterday: {km} {kind}"
     candidates: list[str] = []
+    # Phase 8: the heat clause is optional like every other clause -- `_fit` drops it
+    # when the line would not fit, and never drops a number that has no shorter form.
+    warm = f", {run.warm}" if getattr(run, "warm", None) else ""
     if run.drift_pct is not None and run.drift_pct >= 10:
-        candidates.append(f"{base}, HR drift {run.drift_pct:.1f}%.")
+        candidates.append(f"{base}, HR drift {run.drift_pct:.1f}%{warm}.")
     if run.avg_hr_bpm is not None:
-        candidates.append(f"{base}, avg HR {int(round(run.avg_hr_bpm))}.")
+        candidates.append(f"{base}, avg HR {int(round(run.avg_hr_bpm))}{warm}.")
+    if warm:
+        candidates.append(f"{base}{warm}.")
     candidates.append(f"{base}.")
     return _fit(candidates)
 

@@ -27,7 +27,7 @@ class RunOnceWiringTests(unittest.TestCase):
         store.read.return_value = _State()
         seen = {}
 
-        def fake_run_cycle(*, settings, metrics, store_factory):
+        def fake_run_cycle(*, settings, metrics, store_factory, zone_name=None):
             # Exactly how run_cycle uses it: call it, then enter the result.
             with store_factory() as entered:
                 seen["store"] = entered
@@ -135,3 +135,17 @@ class RefreshViewsCommandTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FixedTests(unittest.TestCase):
+    """The heat-fit dry-run line: numeric columns at fixed places."""
+
+    def test_a_long_numeric_is_cut_to_its_places(self):
+        from decimal import Decimal
+
+        from collector.__main__ import _fixed
+
+        long_r2 = Decimal("0.0044459782659548797707274824182400100711392970084920349")
+        self.assertEqual(_fixed(long_r2, 4), "0.0044")
+        self.assertEqual(_fixed(Decimal("0.00402021186256267"), 5, signed=True), "+0.00402")
+        self.assertEqual(_fixed(None, 4), "-")

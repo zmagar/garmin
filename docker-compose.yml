@@ -91,6 +91,14 @@ services:
       WEEKLY_LAST_ATTEMPT: ${WEEKLY_LAST_ATTEMPT:-21:00}
       WEEKLY_WINDOW_END: ${WEEKLY_WINDOW_END:-21:15}
       WEEKLY_CHECK_EVERY_MIN: ${WEEKLY_CHECK_EVERY_MIN:-15}
+      # --- Phase 8: weather for runs ----------------------------------------
+      # The archive is the source of record and lags by days; the forecast endpoint
+      # fills in the last week so the briefing can talk about yesterday.
+      WEATHER_BASE_URL: ${WEATHER_BASE_URL:-https://archive-api.open-meteo.com/v1/archive}
+      WEATHER_FORECAST_URL: ${WEATHER_FORECAST_URL:-https://api.open-meteo.com/v1/forecast}
+      WEATHER_MAX_REQUESTS_PER_CYCLE: ${WEATHER_MAX_REQUESTS_PER_CYCLE:-5}
+      WEATHER_REQUEST_SPACING_S: ${WEATHER_REQUEST_SPACING_S:-2}
+      WEATHER_TIMEOUT_S: ${WEATHER_TIMEOUT_S:-30}
     volumes:
       - ./data:/data
       - ./raw:/app/raw

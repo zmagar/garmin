@@ -121,9 +121,12 @@ def _band_word(facts: WeeklyFacts) -> str:
 def _fitness_phrase(facts: WeeklyFacts, *, with_delta: bool) -> str:
     if not facts.fitness_est:
         return FITNESS_MISSING
+    # Phase 8: when the heat gate is on the number is already corrected, and saying so
+    # is the whole point of the correction.
+    label = "fitness est. (heat-adjusted)" if facts.heat_adjusted else "fitness est."
     if with_delta and facts.fitness_delta:
-        return f"fitness est. {facts.fitness_est} ({facts.fitness_delta} in four weeks)"
-    return f"fitness est. {facts.fitness_est}"
+        return f"{label} {facts.fitness_est} ({facts.fitness_delta} in four weeks)"
+    return f"{label} {facts.fitness_est}"
 
 
 def _hrv_fitness_line(facts: WeeklyFacts) -> str:

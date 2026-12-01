@@ -80,8 +80,14 @@ select r.activity_id,
        r.avg_hr_bpm,
        r.indoor,
        r.drift_pct,
-       coalesce(r.avg_hr_bpm <= analysis_cfg('easy_run_max_avg_hr'), false) as easy
+       coalesce(r.avg_hr_bpm <= analysis_cfg('easy_run_max_avg_hr'), false) as easy,
+       -- Phase 8: was it hot? Both numbers are already time-weighted over the run.
+       w.temperature_c,
+       w.dew_point_c,
+       coalesce(analysis_cfg('briefing_warm_temperature_c'), 24) as warm_temperature_c,
+       coalesce(analysis_cfg('briefing_warm_dew_point_c'), 18)     as warm_dew_point_c
 from runs_overview r
+left join per_run_weather w using (activity_id)
 where r.local_date = %(day)s::date - 1
 order by r.moving_duration_s desc nulls last, r.start_time_local
 limit 1
@@ -162,6 +168,36 @@ def fmt_minutes(offset: Any) -> str | None:
     return f"{abs(minutes)} min {'later' if minutes > 0 else 'earlier'}"
 
 
+def _float_or_none(value: Any) -> float | None:
+    try:
+        return None if value is None else float(value)
+    except (TypeError, ValueError):  # pragma: no cover - the view returns numerics
+        return None
+
+
+def warm_clause(run_row: Mapping[str, Any] | None) -> str | None:
+    """``warm: 24 °C`` when the run was hot, ``None`` when it was not (or unknown).
+
+    Temperature leads and dew point follows only when it clears its own threshold --
+    the dew point is the number the analysis uses, but "24 °C" is the one a person
+    recognises. A run with no weather yet says nothing rather than guessing.
+    """
+    if not run_row:
+        return None
+    temperature = _float_or_none(run_row.get("temperature_c"))
+    dew_point = _float_or_none(run_row.get("dew_point_c"))
+    if temperature is None:
+        return None
+    warm_at = _float_or_none(run_row.get("warm_temperature_c"))
+    dew_at = _float_or_none(run_row.get("warm_dew_point_c"))
+    if warm_at is None or temperature < warm_at:
+        return None
+    clause = f"warm: {int(round(temperature))} °C"
+    if dew_point is not None and dew_at is not None and dew_point >= dew_at:
+        clause += f", dew {int(round(dew_point))} °C"
+    return clause
+
+
 @dataclass(frozen=True)
 class RunFacts:
     """Yesterday's run, already formatted for a sentence."""
@@ -173,6 +209,11 @@ class RunFacts:
     indoor: bool
     drift_pct: float | None
     easy: bool
+    #: Phase 8. ``warm`` is the whole clause ("warm: 24 °C"), or ``None`` when the run
+    #: was cool, has no weather yet, or the clause did not fit the line.
+    warm: str | None = None
+    warm_temperature_c: float | None = None
+    warm_dew_point_c: float | None = None
 
 
 @dataclass(frozen=True)
@@ -244,6 +285,9 @@ class Facts:
                     else None
                 ),
                 easy=bool(run_row.get("easy")),
+                warm=warm_clause(run_row),
+                warm_temperature_c=_float_or_none(run_row.get("temperature_c")),
+                warm_dew_point_c=_float_or_none(run_row.get("dew_point_c")),
             )
 
         return cls(

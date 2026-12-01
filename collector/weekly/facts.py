@@ -82,7 +82,8 @@ select b.week_start,
        h.high_ms,
        h.band,
        f.trend_vo2max_est                         as fitness_est,
-       f.four_weeks_ago                           as fitness_4w_ago
+       f.four_weeks_ago                           as fitness_4w_ago,
+       coalesce(f.heat_adjusted, false)           as heat_adjusted
   from bounds b
   left join weekly_volume v on v.week_start = b.week_start
   left join lateral (
@@ -131,11 +132,14 @@ select b.week_start,
        where x.date = b.as_of
   ) h on true
   left join lateral (
-      select y.trend_vo2max_est,
-             (select z.trend_vo2max_est
-                from fitness_trend z
-               where z.date = b.as_of - 28)                     as four_weeks_ago
-        from fitness_trend y
+      -- Phase 8: the ADJUSTED trend, which equals the observed one when the heat gate
+      -- is off, so the message never has to branch on the gate itself.
+      select y.trend_vo2max_est_adj                     as trend_vo2max_est,
+             y.heat_adjusted,
+             (select z.trend_vo2max_est_adj
+                from fitness_trend_adj z
+               where z.date = b.as_of - 28)              as four_weeks_ago
+        from fitness_trend_adj y
        where y.date = b.as_of
   ) f on true
 """
@@ -248,6 +252,7 @@ class WeeklyFacts:
     hrv_band: str | None                # green | yellow | red
     fitness_est: str | None
     fitness_delta: str | None           # "up 1.2"
+    heat_adjusted: bool = False         # the fitness numbers were heat-corrected
 
     @classmethod
     def from_row(
@@ -304,6 +309,7 @@ class WeeklyFacts:
             hrv_band=data["band"],
             fitness_est=_one_place(data["fitness_est"]),
             fitness_delta=fmt_delta(data["fitness_est"], data["fitness_4w_ago"], places=1),
+            heat_adjusted=bool(data.get("heat_adjusted")),
         )
 
     def as_dict(self) -> dict[str, Any]:
