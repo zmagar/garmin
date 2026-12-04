@@ -85,6 +85,7 @@ class LiveDatabaseTests(LiveDatabaseCase):
                 "011_strain",
                 "012_weather",
                 "013_strain_hrv_threshold",
+                "014_hr_zones_effort",
             ],
         )
         self.assertEqual(self.skipped, [])

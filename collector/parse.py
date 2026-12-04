@@ -596,6 +596,12 @@ def run_row(
         "anaerobic_te": _float(summary.get("anaerobicTrainingEffect")),
         "training_effect_label": label if isinstance(label, str) else None,
         "activity_training_load": _float(summary.get("activityTrainingLoad")),
+        # The watch's own answers to "how hard was that?" and "how did it feel?".
+        # Stored exactly as Garmin records them (raw/activity/<id>.json) and rescaled
+        # only in runs_overview, so the number can always be checked against the file.
+        # RPE arrives as 10-100 (the 1-10 answer x10); feel as 0-100 in steps of 25.
+        "rpe_raw": _int(summary.get("directWorkoutRpe")),
+        "feel_raw": _int(summary.get("directWorkoutFeel")),
         "source_file": ",".join(source_files),
     }
 

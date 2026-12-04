@@ -300,7 +300,47 @@ class ActivityAndRunTests(unittest.TestCase):
         self.assertEqual(row["training_effect_label"], "TEMPO")
         self.assertEqual(row["activity_training_load"], 101.5)
         self.assertIsNone(row["elev_gain_m"])  # summaryDTO has no elevation here
+        # Phase 9: the watch's own answers, absent here -- stored as NULL, never 0,
+        # because 0 would read as "no effort" instead of "no answer".
+        self.assertIsNone(row["rpe_raw"])
+        self.assertIsNone(row["feel_raw"])
         self.assertEqual(row["source_file"], "activity/41000000001.json")
+
+    def test_the_watch_s_effort_answers_are_stored_raw(self):
+        """docs/PHASE9_PLAN.md §0 and §3.1: 10-100 and 0-100 as Garmin gives them.
+
+        The rescale to 1-10 lives in runs_overview, so these two numbers must stay
+        exactly what the file says -- that is what makes them auditable.
+        """
+        detail = run_detail()
+        detail["summaryDTO"] = {**detail["summaryDTO"],
+                                "directWorkoutRpe": 60, "directWorkoutFeel": 50}
+        row = parse.run_row(detail, "activity/41000000001.json")
+        self.assertEqual(row["rpe_raw"], 60)
+        self.assertEqual(row["feel_raw"], 50)
+
+    def test_an_effort_answer_of_null_is_no_answer(self):
+        detail = run_detail()
+        detail["summaryDTO"] = {**detail["summaryDTO"],
+                                "directWorkoutRpe": None, "directWorkoutFeel": None}
+        row = parse.run_row(detail, "activity/41000000001.json")
+        self.assertIsNone(row["rpe_raw"])
+        self.assertIsNone(row["feel_raw"])
+
+    def test_one_answer_without_the_other_is_kept(self):
+        """They are parsed independently: a future run may carry one and not the other."""
+        detail = run_detail()
+        detail["summaryDTO"] = {**detail["summaryDTO"], "directWorkoutRpe": 80}
+        row = parse.run_row(detail, "activity/41000000001.json")
+        self.assertEqual(row["rpe_raw"], 80)
+        self.assertIsNone(row["feel_raw"])
+
+    def test_a_feel_value_off_the_scale_is_kept_but_not_worded(self):
+        """33 is stored as 33; runs_overview gives it no label rather than rounding it
+        into somebody else's word (the view's CASE has no branch for it)."""
+        detail = run_detail()
+        detail["summaryDTO"] = {**detail["summaryDTO"], "directWorkoutFeel": 33}
+        self.assertEqual(parse.run_row(detail, "x.json")["feel_raw"], 33)
 
     def test_treadmill_runs_are_indoor(self):
         detail = run_detail(activityTypeDTO={"typeKey": "treadmill_running"})

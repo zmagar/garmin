@@ -406,6 +406,40 @@ garmin/                  # repo root → deployed to /opt/docker/garmin
   raw/  samples/         # git-ignored
 ```
 
+## Phase 9 — Time in heart-rate zones, and perceived effort — built, awaiting verification
+
+> Design, every formula and the exact SQL: `docs/PHASE9_PLAN.md` (approved
+> 2026-12-04). Verification, batch by batch: `docs/PHASE9_VERIFY.md`.
+
+Two numbers Garmin Connect shows that this database did not: how long each run spent in
+each heart-rate zone, and what the watch's own perceived-effort prompt answered.
+
+**Zones.** `migrations/014_hr_zones_effort.sql` computes seconds per zone from
+`run_samples` — the FIT records already stored — as a materialized `run_hr_zones`
+(six rows per zoned run, zeros included, unique index on `(activity_id, zone)`) and an
+ISO-week `weekly_hr_zones`. Boundaries are fractions of the **same HR_max the fitness
+estimate uses**, published as `analysis_hr_max()`; `009_fitness.sql` keeps its own copy
+of that derivation, and `tests/test_zones_live.py` asserts the two agree on five fixture
+histories (override set, too few runs, implausibly low, implausibly high, normal) so the
+duplication cannot drift. Lower bounds are inclusive, zone 5 has no ceiling, each sample
+stands for the time to the next one **capped at `hr_zone_gap_cap_s`** (10 s, so a pause
+is not training time) and 5 s for the last, and a sample with no pulse belongs to no zone
+— enforced in a `WHERE`, because a NULL would otherwise fall through the `CASE` into
+zone 5. A run with an unusable HR_max or no pulse at all gets **no rows**: "we cannot
+say" is not "zero minutes everywhere".
+
+**Effort.** `directWorkoutRpe` (10–100, the 1–10 answer ×10) and `directWorkoutFeel`
+(0–100 in steps of 25, the five words) are stored raw on `runs` and rescaled only in
+`runs_overview`, which gains `rpe`, `feel_label` and `session_rpe_load` (**Foster's
+session-RPE**, RPE × moving minutes — deliberately not rescaled to Garmin's load, so the
+two can be compared as they are). Your real data settled the units: 20 runs between
+2025-05-21 and 2026-10-19, RPE only ever 30/40/50/60/80, feel only 25/50/75.
+
+**Where it shows up.** The Runs dashboard gains a stacked "Time in zones" panel (long
+format, fixed calm-to-hot colours) and the recent-runs table gains `RPE`, `Feel`,
+`sRPE (RPE×min)`, `Z2 min` and `Z4+ min` (the run's own minutes); Run detail gains a
+horizontal bar per zone.
+
 ## Decisions
 
 - 2026-11-09 — Use Garmin's official Python client instead of a hand-written one.
@@ -417,6 +451,23 @@ garmin/                  # repo root → deployed to /opt/docker/garmin
   `activities`, `runs`, `run_laps`, `run_samples` (+ `normalize_state`), keyed on
   the natural keys `PLAN.md` listed; `loaded_at` is the last time the row
   *changed*, which is what makes a re-run a no-op.
+- 2026-12-04 — **One HR_max, two copies of its SQL, for now.** Phase 9's zone model needs
+  the same HR_max the fitness estimate derives, so it is published as
+  `analysis_hr_max()` / `analysis_hr_max_ok()`. `009_fitness.sql` was *not* moved onto
+  them: dropping and recreating a materialized view the Phase 7 oracle measures is risk
+  without benefit. Drift is caught by tests instead (five fixture histories), and moving
+  the matview onto the shared function is a later cleanup in its own migration.
+- 2026-12-04 — **Zone seconds are capped, not interpolated.** A sample stands for the
+  time until the next one, at most `hr_zone_gap_cap_s` (10 s); the closing sample stands
+  for 5 s. A pause, a lost strap or a traffic light is not training time.
+- 2026-12-04 — **No zone rows when the model does not apply**: an unusable HR_max, or a
+  run with no sample that has a pulse. A row of zeros would be a measurement, and there
+  was none.
+- 2026-12-04 — **Effort is stored raw and rescaled in the view.** `runs.rpe_raw` /
+  `runs.feel_raw` hold exactly what Garmin sent, so a number can always be checked
+  against `raw/activity/<id>.json`; `rpe`, `feel_label` and `session_rpe_load` are view
+  columns. `session_rpe_load` is unconverted Foster session-RPE (RPE × moving minutes),
+  shown beside Garmin's training load rather than rescaled to it.
 - 2026-11-23 — **No foreign keys on `run_laps`/`run_samples`.** A FIT can be
   stored while its detail JSON failed (a contained 4xx in `sync`); the data that
   did arrive is still valid, and a constraint would throw it away.

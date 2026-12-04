@@ -146,6 +146,8 @@ TABLES: Mapping[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
             "anaerobic_te",
             "training_effect_label",
             "activity_training_load",
+            "rpe_raw",
+            "feel_raw",
             "source_file",
         ),
         ("activity_id",),

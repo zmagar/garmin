@@ -48,6 +48,10 @@ VIEWS = {
     "aerobic_efficiency_adj",
     "fitness_estimate_adj",
     "fitness_trend_adj",
+    # Phase 9: heart-rate zones (per run, materialized, and per week), plus the three
+    # columns migration 014 appends to runs_overview.
+    "run_hr_zones",
+    "weekly_hr_zones",
 }
 
 #: Only the run-detail dashboard may read the run base tables
@@ -97,8 +101,12 @@ def sql_without_literals(sql: str) -> str:
     return re.sub(r"'(?:[^']|'')*'", " ", sql)
 
 
+#: Words the FROM/JOIN regex picks up that are not relations.
+NOT_RELATIONS = {"lateral"}
+
+
 def relations(sql: str) -> set[str]:
-    return {name.lower() for name in SELECT.findall(sql_without_literals(sql))}
+    return {name.lower() for name in SELECT.findall(sql_without_literals(sql))} - NOT_RELATIONS
 
 
 class DashboardShapeTests(unittest.TestCase):
@@ -124,7 +132,8 @@ class DashboardShapeTests(unittest.TestCase):
             for panel in panels(document):
                 with self.subTest(f"{name}/{panel.get('id')}"):
                     self.assertTrue(panel.get("title"))
-                    self.assertIn(panel["type"], {"stat", "table", "timeseries"})
+                    # bargauge: the one Phase 9 panel, minutes per zone as bars.
+                    self.assertIn(panel["type"], {"bargauge", "stat", "table", "timeseries"})
                     self.assertEqual(panel["datasource"], DATASOURCE)
 
     def test_every_target_runs_sql_on_the_garmin_datasource(self):
@@ -259,7 +268,7 @@ class RunsDashboardTests(unittest.TestCase):
         sql = self.panel("Recent runs")["targets"][0]["rawSql"]
         # Phase 8 added a left join for the temperature and dew point columns; the run
         # rows themselves still come from the overview view.
-        self.assertEqual(relations(sql), {"runs_overview", "per_run_weather"})
+        self.assertEqual(relations(sql), {"runs_overview", "per_run_weather", "run_hr_zones"})
 
     def test_every_row_links_to_the_run_detail_dashboard_with_its_own_clock(self):
         defaults = self.panel("Recent runs")["fieldConfig"]["defaults"]
@@ -291,6 +300,87 @@ class RunDetailDashboardTests(unittest.TestCase):
         for panel, target in targets(self.document):
             with self.subTest(panel["title"]):
                 self.assertIn("$activity_id", target["rawSql"])
+
+
+class ZonePanelTests(unittest.TestCase):
+    """docs/PHASE9_PLAN.md §4 — the three new panel pieces."""
+
+    ZONE_COLOURS = {
+        "Z0": "#8e8e8e",
+        "Z1": "#73BF69",
+        "Z2": "#FADE2A",
+        "Z3": "#FF9830",
+        "Z4": "#F2495C",
+        "Z5": "#B877D9",
+    }
+
+    def setUp(self):
+        self.runs = dashboards()["garmin-runs"]
+        self.detail = dashboards()["garmin-run-detail"]
+
+    def panel(self, document, title):
+        return next(p for p in document["panels"] if p["title"] == title)
+
+    def test_the_zone_panel_is_long_format(self):
+        """Six bands in one panel means a metric column, not six queries: Grafana turns
+        (time, metric, value) into one series per metric name."""
+        target = self.panel(self.runs, "Time in zones")["targets"][0]
+        self.assertEqual(len(self.panel(self.runs, "Time in zones")["targets"]), 1)
+        sql = target["rawSql"]
+        self.assertIn("as metric", sql)
+        self.assertIn("as value", sql)
+        self.assertIn("as time", sql)
+        self.assertEqual(target["format"], "time_series")
+
+    def test_the_bands_are_stacked_in_fixed_colours(self):
+        panel = self.panel(self.runs, "Time in zones")
+        self.assertEqual(panel["fieldConfig"]["defaults"]["custom"]["stacking"]["mode"], "normal")
+        overrides = {
+            override["matcher"]["options"]: override["properties"][0]["value"]["fixedColor"]
+            for override in panel["fieldConfig"]["overrides"]
+            if override["properties"][0]["id"] == "color"
+        }
+        self.assertEqual(overrides, self.ZONE_COLOURS)
+
+    def test_the_zone_panel_uses_minutes(self):
+        panel = self.panel(self.runs, "Time in zones")
+        self.assertEqual(panel["fieldConfig"]["defaults"]["unit"], "m")
+
+    def test_the_recent_runs_table_gains_the_effort_and_zone_columns(self):
+        sql = self.panel(self.runs, "Recent runs")["targets"][0]["rawSql"]
+        for header in ("RPE", "Feel", "sRPE (RPE×min)", "Z2 min", "Z4+ min"):
+            with self.subTest(header):
+                self.assertIn(f'"{header}"', sql)
+        # Every one of them is text, so an absent value is an empty cell, not a 0.
+        for column in ("r.rpe", "r.session_rpe_load", "z2.seconds", "z4.seconds"):
+            with self.subTest(column):
+                self.assertRegex(sql, rf"coalesce\(to_char\(round\({column}")
+        self.assertIn("coalesce(r.feel_label, '')", sql)
+
+    def test_the_zone_columns_are_the_run_s_own_minutes_not_its_week_s(self):
+        """D2: both laterals filter on the row's activity_id."""
+        sql = self.panel(self.runs, "Recent runs")["targets"][0]["rawSql"]
+        self.assertEqual(sql.count("where z.activity_id = r.activity_id"), 2)
+        self.assertNotIn("weekly_hr_zones", sql)
+
+    def test_the_zone_columns_sum_the_bands_rather_than_counting_them(self):
+        sql = self.panel(self.runs, "Recent runs")["targets"][0]["rawSql"]
+        self.assertIn("sum(case when z.zone = 2 then z.seconds else 0 end)", sql)
+        self.assertIn("sum(case when z.zone >= 4 then z.seconds else 0 end)", sql)
+
+    def test_the_run_detail_zone_bars_filter_on_the_selected_activity(self):
+        panel = self.panel(self.detail, "Time in zones")
+        target = panel["targets"][0]
+        self.assertEqual(panel["type"], "bargauge")
+        self.assertEqual(target["format"], "table")
+        self.assertIn("where z.activity_id = $activity_id", target["rawSql"])
+        self.assertIn("round(z.seconds / 60.0, 1)", target["rawSql"])
+
+    def test_the_run_detail_bars_are_horizontal_and_start_at_zero(self):
+        panel = self.panel(self.detail, "Time in zones")
+        self.assertEqual(panel["options"]["orientation"], "horizontal")
+        self.assertEqual(panel["fieldConfig"]["defaults"]["unit"], "m")
+        self.assertEqual(panel["fieldConfig"]["defaults"]["min"], 0)
 
 
 class ProvisioningTests(unittest.TestCase):
