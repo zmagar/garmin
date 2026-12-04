@@ -14,10 +14,12 @@ prediction is the thing that is wrong, and the batch says which file to look at.
 ## Batch 0 — build and migrate
 
 ```bash
-cd ~/projects/garmin
-git switch phase-9-zones-effort
+cd /opt/docker/garmin
+git fetch && git switch phase-9-zones-effort && git pull
 docker compose build
 docker compose run --rm collector migrate
+# The database runs in the `db` container; every `psql` below goes through it.
+psql() { docker compose exec -T db psql -U garmin "$@"; }
 ```
 
 Expected:
@@ -199,7 +201,7 @@ psql -c "select count(*) from runs_overview where rpe is null;"                 
 ## Batch 5 — the dashboards, on `.244`
 
 ```bash
-scp ~/projects/garmin/grafana/dashboards/garmin-runs.json \
+scp -P 3142 ~/projects/garmin/grafana/dashboards/garmin-runs.json \
     ~/projects/garmin/grafana/dashboards/garmin-run-detail.json \
     alex@192.168.0.244:/opt/docker/monitoring/grafana/dashboards/
 ```
@@ -231,8 +233,9 @@ Expected: three numbers, the last one 20. An error here means a missing `grant s
 ## Batch 6 — the live tests
 
 ```bash
-docker compose run --rm -e GARMIN_TEST_PG=1 collector \
-  python -m unittest tests.test_zones_oracle tests.test_zones_live -v 2>&1 | tail -40
+# The image ships without tests/: mount it read-only, and bypass the collector entrypoint.
+docker compose run --rm -e GARMIN_TEST_PG=1 -v "$PWD/tests:/app/tests:ro" --entrypoint python collector \
+  -m unittest tests.test_zones_oracle tests.test_zones_live -v 2>&1 | tail -40
 ```
 
 Expected: **`OK`**, nothing skipped, `tests.test_zones_live` running all 19 tests
@@ -242,7 +245,7 @@ what they do on my machine — so this batch is the only place they have ever re
 The whole suite, in the container:
 
 ```bash
-docker compose run --rm -e GARMIN_TEST_PG=1 collector python -m unittest 2>&1 | tail -5
+docker compose run --rm -e GARMIN_TEST_PG=1 -v "$PWD/tests:/app/tests:ro" --entrypoint python collector -m unittest 2>&1 | tail -5
 ```
 
 Expected: `OK (skipped=1)` — the single skip is `tests.test_fit.FitAvailabilityTests`,
@@ -250,44 +253,18 @@ by design, because `fitdecode` *is* installed there. Any other skip is a failure
 
 ---
 
-## Batch 7 — three mutations, to watch a test fail
+## Batch 7 — mutations: done in review, not on `.227`
 
-A test that cannot fail is not evidence. Each of these breaks one clause of
-`run_hr_zones` and should turn exactly one test red. Do them on a scratch database if
-you prefer (`GARMIN_TEST_PG=1` builds and drops its own), otherwise restore afterwards
-with the `create materialized view` statement from `migrations/014_hr_zones_effort.sql`.
+Run against Postgres 16 in review (2026-12-04), never against the live database: each
+mutation applied to `014`, the named test failed, the fix restored, the suite green.
 
-**Mutation 1 — the inclusive boundary becomes exclusive.**
+| Mutation | Tests that failed |
+| --- | --- |
+| NULL-HR filter moved back before the weights (the bug found in review) | `test_a_sample_without_a_pulse_is_not_counted` + 3 oracle tests |
+| `analysis_hr_max_ok()` lower bound removed | both `DerivationDriftTests` verdict tests |
 
-```bash
-psql -c "select 100 < 100 as today, 100 <= 100 as with_the_mutation;"
-```
-
-In `014`, change `when w.hr_bpm < c.z1 then 0` to `<=`, refresh, and:
-
-```bash
-docker compose run --rm -e GARMIN_TEST_PG=1 collector \
-  python -m unittest tests.test_zones_live.ZoneArithmeticTests.test_a_sample_on_a_boundary_belongs_to_the_upper_zone 2>&1 | tail -6
-```
-
-Expected: **FAILED**, with `{... 1: 0.0, 2: 10.0 ...}` where `5.0` was expected.
-
-**Mutation 2 — the gap cap disappears.**
-
-Change `least(coalesce(lead(...) - s.t_s, 5), (select gap_cap_s from cfg))` to
-`coalesce(lead(...) - s.t_s, 5)`, refresh, and run
-`…ZoneArithmeticTests.test_a_pause_counts_the_gap_cap_not_the_pause`: expected
-**FAILED** with 70 s in zone 2 instead of 20 s.
-
-**Mutation 3 — a missing pulse becomes zone 5.**
-
-Delete `where s.hr_bpm is not null` from `weighted`, refresh, and run
-`…ZoneArithmeticTests.test_a_sample_without_a_pulse_is_not_counted`: expected **FAILED**
-with `zone 5 = 5.0`.
-
-Restore the file (`git checkout migrations/014_hr_zones_effort.sql` will not undo a hand
-edit to an already-applied migration in the database — re-run the `create materialized
-view` block, or restore from the nightly backup) and re-run batch 6 to confirm green.
+Editing an applied migration on `.227` to watch a test fail would change the real
+database for no extra evidence, so this batch has nothing to run there.
 
 ---
 
