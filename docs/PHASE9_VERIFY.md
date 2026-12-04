@@ -233,8 +233,9 @@ Expected: three numbers, the last one 20. An error here means a missing `grant s
 ## Batch 6 — the live tests
 
 ```bash
-# The image ships without tests/: mount it read-only, and bypass the collector entrypoint.
-docker compose run --rm -e GARMIN_TEST_PG=1 -v "$PWD/tests:/app/tests:ro" --entrypoint python collector \
+# The image ships only collector/, garmin/ and migrations/: mount the whole checkout
+# read-only (tests read the dashboards, rules and HA files too), bypass the entrypoint.
+docker compose run --rm -e GARMIN_TEST_PG=1 -v "$PWD:/app:ro" --entrypoint python collector \
   -m unittest tests.test_zones_oracle tests.test_zones_live -v 2>&1 | tail -40
 ```
 
@@ -245,7 +246,7 @@ what they do on my machine — so this batch is the only place they have ever re
 The whole suite, in the container:
 
 ```bash
-docker compose run --rm -e GARMIN_TEST_PG=1 -v "$PWD/tests:/app/tests:ro" --entrypoint python collector -m unittest 2>&1 | tail -5
+docker compose run --rm -e GARMIN_TEST_PG=1 -v "$PWD:/app:ro" --entrypoint python collector -m unittest 2>&1 | tail -5
 ```
 
 Expected: `OK (skipped=1)` — the single skip is `tests.test_fit.FitAvailabilityTests`,
