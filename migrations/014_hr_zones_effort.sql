@@ -141,7 +141,10 @@ zoned as (
      where analysis_hr_max_ok()
 ),
 -- The weight of each sample: the time until the next one, capped, and 5 s for the
--- last one (the sample grid, not a threshold).
+-- last one (the sample grid, not a threshold). The gap is measured over EVERY sample,
+-- pulse or not: a sample whose HR dropped out still occupies its time, so the sample
+-- before it must not stretch over it (that would file the dropout's seconds in the
+-- previous sample's zone).
 weighted as (
     select s.activity_id,
            s.t_s,
@@ -152,9 +155,6 @@ weighted as (
                  (select gap_cap_s from cfg))                        as weight_s
       from run_samples s
       join zoned using (activity_id)
-     -- A sample without a pulse belongs to no zone, and this has to be a WHERE: in the
-     -- CASE below a NULL falls through to ELSE and would be filed as zone 5.
-     where s.hr_bpm is not null
 ),
 banded as (
     select w.activity_id,
@@ -167,6 +167,10 @@ banded as (
                 else 5 end                                           as zone
       from weighted w
       cross join cfg c
+     -- A sample without a pulse belongs to no zone, and this has to be a WHERE, after
+     -- the weights: in the CASE above a NULL falls through to ELSE and would be filed
+     -- as zone 5; before the weights it would hand its seconds to its neighbour.
+     where w.hr_bpm is not null
 )
 select b.activity_id,
        z.zone,

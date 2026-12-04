@@ -256,8 +256,13 @@ A run gets **no rows at all** in two cases, both deliberate (D1):
 * its HR_max is unusable (none derivable, or outside the plausibility band) — the model
   does not apply;
 * it has **no sample with a pulse** — every `run_samples.hr_bpm` is NULL, so there is no
-  time to attribute to any band. The `where s.hr_bpm is not null` in `weighted` makes this
+  time to attribute to any band. The `where w.hr_bpm is not null` in `banded` makes this
   fall out of the grouping for free, and §5.2 mutation 5 is what proves it.
+
+> **Amended in review (2026-12-04):** the filter sits in `banded`, AFTER the weights. In
+> `weighted` (the first version) it removed dropout samples before `lead()`, so the sample
+> before a dropout stretched over it and its seconds were filed in that sample's zone;
+> `test_a_sample_without_a_pulse_is_not_counted` and the three oracle tests caught it.
 
 Both are "we cannot say", never "you spent zero minutes in every zone": a row of zeros is
 a measurement, and there was none. §7 batch 2 counts both kinds and names the reason.

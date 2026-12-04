@@ -283,6 +283,19 @@ class DerivationDriftTests(ZonesCase):
         for index, max_hr in enumerate(max_hrs):
             self.add_run(1000 + index, self.evening() + timedelta(days=index), max_hr_bpm=max_hr)
 
+    def add_resting_hr(self, days):
+        """Resting HR from 10 days before the first run to after the last, so
+        fitness_estimate's first gate ('no resting heart rate') passes and the HR_max
+        gates are the ones that decide."""
+        first = self.evening().date() - timedelta(days=10)
+        for offset in range(days + 12):
+            self.conn.execute(
+                "insert into wellness_daily (date, resting_hr_bpm, source_file) "
+                "values (%s, 50, 'test')",
+                (first + timedelta(days=offset),),
+            )
+        self.conn.commit()                           # refresh_views reads on its own connection
+
     def verdict(self):
         """``(analysis_hr_max(), analysis_hr_max_ok(), the CTE's value)``."""
         return (
@@ -328,22 +341,24 @@ class DerivationDriftTests(ZonesCase):
         """The same three situations, read from fitness_estimate instead: no row value
         when there is no HR_max, and the published reason when the band is missed."""
         self.add_history([120] * 25)
+        self.add_resting_hr(25)
         self.refresh()
-        reasons = self.rows(
-            "select distinct skipped_reason from fitness_estimate where skipped_reason is not null"
-        )
-        self.assertIn("implausible max HR", {row["skipped_reason"] for row in reasons})
+        reasons = {row["skipped_reason"] for row in self.rows(
+            "select distinct skipped_reason from fitness_estimate")}
+        self.assertEqual(reasons, {"implausible max HR"})
+        self.assertIs(self.scalar("select analysis_hr_max_ok()"), False)
 
-    def test_the_functions_agree_with_the_published_estimate(self):
-        """Where the matview did publish a number, it is the function's number."""
+    def test_a_plausible_history_passes_the_matviews_hr_gates_too(self):
+        """The other side of the same verdict: with a usable HR_max the matview gets
+        past every HR gate (these runs have no samples, so the next reason is the
+        missing steady window), and the function says ok."""
         self.add_history([150 + index % 40 for index in range(25)] + [191, 189])
+        self.add_resting_hr(27)
         self.refresh()
-        published = self.scalar(
-            "select distinct hr_max_bpm from fitness_estimate where hr_max_bpm is not null"
-        )
-        if published is None:                        # no run produced an estimate
-            self.skipTest("no fitness estimate row in this fixture")
-        self.assertEqual(published, self.scalar("select analysis_hr_max()"))
+        reasons = {row["skipped_reason"] for row in self.rows(
+            "select distinct skipped_reason from fitness_estimate")}
+        self.assertEqual(reasons, {"no steady window"})
+        self.assertIs(self.scalar("select analysis_hr_max_ok()"), True)
 
 
 if __name__ == "__main__":
