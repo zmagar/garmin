@@ -94,6 +94,12 @@ class ZonesCase(LiveDatabaseCase):
     def evening(self, day: date = date(2026, 3, 2)) -> datetime:
         return datetime.combine(day, time(9, 0), tzinfo=LA)
 
+    def pin_standard_zones(self) -> None:
+        """The arithmetic tests are about HOW a zone minute is counted, so they pin the
+        textbook 50/60/70/80/90 % model; 015 moved the live boundaries to the watch's."""
+        self.set_config(hr_zone_1_pct=0.50, hr_zone_2_pct=0.60, hr_zone_3_pct=0.70,
+                        hr_zone_4_pct=0.80, hr_zone_5_pct=0.90)
+
 
 class ZoneArithmeticTests(ZonesCase):
     """docs/PHASE9_PLAN.md §2.3-§2.4, with HR_max pinned to 200."""
@@ -103,6 +109,7 @@ class ZoneArithmeticTests(ZonesCase):
         # 0.50/0.60/0.70/0.80/0.90 x 200 -> 100/120/140/160/180, and the override means
         # the derivation never runs, so these tests are about zones and nothing else.
         self.set_config(fitness_hr_max_bpm=200)
+        self.pin_standard_zones()
 
     def test_the_worked_example(self):
         """13 samples, 5 s each: 25 s in zone 0, 15 in zone 1, 0 in zone 2,
@@ -226,6 +233,7 @@ class WeeklyZoneTests(ZonesCase):
     def setUp(self) -> None:
         super().setUp()
         self.set_config(fitness_hr_max_bpm=200)
+        self.pin_standard_zones()
 
     def test_weeks_start_on_monday_and_mix_treadmill_with_outdoor(self):
         # Monday 2026-03-02 and Wednesday 2026-03-04 are one ISO week; the following
@@ -274,6 +282,41 @@ class WeeklyZoneTests(ZonesCase):
                 conn.rollback()
         finally:
             conn.close()
+
+
+class WatchZoneTests(ZonesCase):
+    """015: the boundaries are the watch's (Garmin Connect, checked 2026-12-04), so with
+    HR_max 181 every edge lands where Garmin puts it: Z1 108-129, Z2 130-147,
+    Z3 148-149, Z4 150-162, Z5 163+ bpm."""
+
+    def test_the_watchs_boundaries_in_bpm(self):
+        self.set_config(fitness_hr_max_bpm=181)
+        self.add_run(1, self.evening())
+        hrs = [107, 108, 129, 130, 147, 148, 149, 150, 162, 163]   # 5 s each, last too
+        self.add_samples(1, [(5 * i, hr) for i, hr in enumerate(hrs)])
+        self.refresh()
+        self.assertEqual(
+            self.zones(1),
+            {0: 5.0, 1: 10.0, 2: 10.0, 3: 10.0, 4: 10.0, 5: 5.0},
+        )
+
+    def test_the_migration_left_the_watchs_values(self):
+        values = {row["key"]: float(row["value"]) for row in self.rows(
+            "select key, value from analysis_config where key like 'hr\\_zone\\__\\_pct'")}
+        self.assertEqual(values, {"hr_zone_1_pct": 0.5966, "hr_zone_2_pct": 0.7182,
+                                  "hr_zone_3_pct": 0.8176, "hr_zone_4_pct": 0.8287,
+                                  "hr_zone_5_pct": 0.9005})
+
+
+class EffortWordingTests(ZonesCase):
+    """015: the watch's word for feel 50 is "Normal", and rpe prints as one decimal."""
+
+    def test_feel_50_is_normal_and_rpe_has_one_decimal(self):
+        self.add_run(1, self.evening())
+        self.conn.execute("update runs set rpe_raw = 50, feel_raw = 50 where activity_id = 1")
+        self.conn.commit()
+        row = self.rows("select rpe::text as rpe, feel_label from runs_overview where activity_id = 1")[0]
+        self.assertEqual((row["rpe"], row["feel_label"]), ("5.0", "normal"))
 
 
 class DerivationDriftTests(ZonesCase):

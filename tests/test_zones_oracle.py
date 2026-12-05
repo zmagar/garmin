@@ -107,7 +107,8 @@ class ZoneOracleTests(LiveDatabaseCase):
 
     def setUp(self) -> None:
         super().setUp()
-        self.set_config(fitness_hr_max_bpm=HR_MAX)
+        self.set_config(fitness_hr_max_bpm=HR_MAX,
+                        **{f"hr_zone_{n}_pct": pct for n, pct in enumerate(PCTS, 1)})
         self.plan = generate()
         for run in self.plan:
             self.conn.execute(

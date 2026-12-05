@@ -784,3 +784,14 @@ and feel parsing, the `analysis_hr_max()` refactor keeping `fitness_estimate` id
 in place, and the dashboard JSON against the macro and long-format rules. I will not call
 the phase done until the live tests pass against real Postgres — on your machine, since
 they cannot run on mine.
+
+> **Amended after verification (2026-12-04): zones match the watch (`015`).** Garmin
+> Connect's Time in Zones for the 2026-05-22 threshold run agreed with ours on zone 5
+> (163+ bpm: 6:32 vs 6.7 min), confirming HR_max 181 and the weighting, but the watch's
+> lower zones are not the default percentages: Z1 108–129, Z2 130–147, Z3 148–149,
+> Z4 150–162, Z5 163+. `015` sets the five fractions to those boundaries over 181
+> (0.5966 / 0.7182 / 0.8176 / 0.8287 / 0.9005, each a hair under the ratio so an integer
+> reading on the edge lands where Garmin puts it), only where 014's defaults are still in
+> place, and refreshes `run_hr_zones`. It also renames feel 50 to "normal" (the watch's
+> word) and rounds `rpe` to one decimal. The arithmetic and oracle tests pin the textbook
+> 50–90 % model, because they test how a zone minute is counted, not where the edges sit.
