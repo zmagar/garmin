@@ -374,7 +374,22 @@ class ZonePanelTests(unittest.TestCase):
         self.assertEqual(panel["type"], "bargauge")
         self.assertEqual(target["format"], "table")
         self.assertIn("where z.activity_id = $activity_id", target["rawSql"])
-        self.assertIn("round(z.seconds / 60.0, 1)", target["rawSql"])
+        self.assertIn("sum(z.seconds) filter (where z.zone = 0)", target["rawSql"])
+
+    def test_the_run_detail_draws_one_bar_per_zone(self):
+        """A bar gauge reduces each FIELD to one value: six rows of a single `minutes`
+        field drew one bar (seen on the 2026-12-04 run). One column per zone, each with
+        the weekly panel's colour, is what makes six bars."""
+        panel = self.panel(self.detail, "Time in zones")
+        sql = panel["targets"][0]["rawSql"]
+        for n in range(6):
+            self.assertIn(f'as "Z{n}"', sql)
+        self.assertNotIn("order by z.zone", sql)
+        self.assertFalse(panel["options"]["reduceOptions"]["values"])
+        weekly = self.panel(self.runs, "Time in zones")
+        colour = lambda p: {o["matcher"]["options"]: o["properties"][0]["value"]["fixedColor"]
+                            for o in p["fieldConfig"]["overrides"]}
+        self.assertEqual(colour(panel), colour(weekly))
 
     def test_the_run_detail_bars_are_horizontal_and_start_at_zero(self):
         panel = self.panel(self.detail, "Time in zones")

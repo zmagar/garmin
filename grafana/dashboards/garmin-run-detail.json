@@ -385,7 +385,7 @@
           "format": "table",
           "rawQuery": true,
           "editorMode": "code",
-          "rawSql": "select 'Z' || z.zone              as \"zone\",\n       round(z.seconds / 60.0, 1) as \"minutes\"\nfrom run_hr_zones z\nwhere z.activity_id = $activity_id\norder by z.zone\n"
+          "rawSql": "-- One column per zone, so the bar gauge draws one bar per zone (a bar gauge\n-- reduces each FIELD to a value; six rows of one field would be a single bar).\nselect\n       round(coalesce(sum(z.seconds) filter (where z.zone = 0), 0) / 60.0, 1) as \"Z0\",\n       round(coalesce(sum(z.seconds) filter (where z.zone = 1), 0) / 60.0, 1) as \"Z1\",\n       round(coalesce(sum(z.seconds) filter (where z.zone = 2), 0) / 60.0, 1) as \"Z2\",\n       round(coalesce(sum(z.seconds) filter (where z.zone = 3), 0) / 60.0, 1) as \"Z3\",\n       round(coalesce(sum(z.seconds) filter (where z.zone = 4), 0) / 60.0, 1) as \"Z4\",\n       round(coalesce(sum(z.seconds) filter (where z.zone = 5), 0) / 60.0, 1) as \"Z5\"\nfrom run_hr_zones z\nwhere z.activity_id = $activity_id\n"
         }
       ],
       "fieldConfig": {
@@ -393,7 +393,8 @@
           "unit": "m",
           "min": 0,
           "color": {
-            "mode": "continuous-GrYlRd"
+            "mode": "fixed",
+            "fixedColor": "#8e8e8e"
           }
         },
         "overrides": [
@@ -408,6 +409,66 @@
                 "value": {
                   "mode": "fixed",
                   "fixedColor": "#8e8e8e"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Z1"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#73BF69"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Z2"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#FADE2A"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Z3"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#FF9830"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Z4"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#F2495C"
                 }
               }
             ]
@@ -431,7 +492,7 @@
       },
       "options": {
         "orientation": "horizontal",
-        "displayMode": "gradient",
+        "displayMode": "basic",
         "showUnfilled": true,
         "minVizHeight": 16,
         "minVizWidth": 8,
@@ -446,7 +507,9 @@
         },
         "reduceOptions": {
           "values": false,
-          "calcs": [],
+          "calcs": [
+            "lastNotNull"
+          ],
           "fields": ""
         }
       },
