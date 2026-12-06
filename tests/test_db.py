@@ -197,6 +197,9 @@ class RefreshViewsTests(unittest.TestCase):
             db.REFRESH_TARGETS,
             {
                 "run_hr_drift": ("runs", "run_samples"),
+                # Zone seconds come from the samples; the boundaries come from
+                # runs.max_hr_bpm, through analysis_hr_max().
+                "run_hr_zones": ("runs", "run_samples"),
                 # The fitness estimate aggregates samples and reads resting HR, so
                 # a corrected resting rate has to re-derive the runs it covers.
                 "fitness_estimate": ("runs", "run_samples", "wellness_daily"),
@@ -215,6 +218,7 @@ class RefreshViewsTests(unittest.TestCase):
             self.conn.statements,
             [
                 "refresh materialized view concurrently run_hr_drift",
+                "refresh materialized view concurrently run_hr_zones",
                 "refresh materialized view concurrently fitness_estimate",
             ],
         )

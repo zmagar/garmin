@@ -92,8 +92,16 @@ class BriefingCase(QuietLogs):
         self.sends: list[tuple[str, str]] = []
         self.rewrites: list[dict] = []
         self.metrics = FakeMetrics()
-        self.briefing = BriefingSettings.from_env({"HA_TOKEN": "token"})
+        # No model unless a test asks for one: the default model is the real local
+        # gemma, and on a host where Ollama answers (.227) the "template" tests would
+        # quietly get a reworded body. They only passed elsewhere because the call
+        # failed and fell back.
+        self.briefing = BriefingSettings.from_env({"HA_TOKEN": "token", "BRIEFING_LLM_MODEL": ""})
         self._patchers = [
+            # A test that reaches the real model is a broken test, wherever it runs.
+            # The briefing swallows model errors (it falls back to the template), so
+            # raising here would pass unnoticed: record the call and fail afterwards.
+            mock.patch.object(run_module.llm_module, "reword", self._no_network),
             mock.patch.object(db, "read_briefing_row", self._read),
             mock.patch.object(db, "claim_briefing", self._claim),
             mock.patch.object(db, "finish_briefing", self._finish),
@@ -104,6 +112,17 @@ class BriefingCase(QuietLogs):
         for patcher in self._patchers:
             patcher.start()
             self.addCleanup(patcher.stop)
+
+    def _no_network(self, **_kwargs):
+        if not hasattr(self, "_model_calls"):
+            self._model_calls = 0
+            self.addCleanup(self._assert_no_model_call)
+        self._model_calls += 1
+        raise llm_module.LlmError("test called the real model")
+
+    def _assert_no_model_call(self):
+        self.assertEqual(self._model_calls, 0,
+                         "a briefing test reached the real model; pass rewrite= or no model")
 
     # -- the fake database -------------------------------------------------
 
@@ -214,7 +233,7 @@ class SendTests(BriefingCase):
         self.facts = NO_SLEEP_FACTS
         result = self.morning(
             at(10, 0), fetch_sleep=self.fetch_sleep(ready=False),
-            briefing=BriefingSettings.from_env({"HA_TOKEN": "token"}),
+            briefing=BriefingSettings.from_env({"HA_TOKEN": "token", "BRIEFING_LLM_MODEL": ""}),
         )
         self.assertEqual(result.action, "sent")
         self.assertIn("No sleep recorded yet.", self.sends[0][1])

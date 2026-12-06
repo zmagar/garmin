@@ -351,7 +351,7 @@
           "format": "table",
           "rawQuery": true,
           "editorMode": "code",
-          "rawSql": "select r.activity_id,\n       to_char(r.local_date, 'Dy Mon DD')          as \"date\",\n       round(r.distance_km::numeric, 2)               as \"km\",\n       to_char(make_interval(secs => round(r.avg_pace_s_per_km)), 'FMMI:SS') as \"pace\",\n       round(r.avg_hr_bpm::numeric, 0)                as \"avg HR\",\n       round(r.activity_training_load::numeric, 0)    as \"load\",\n       round(r.drift_pct::numeric, 1)                 as \"drift %\",\n       -- Phase 8: the weather the run happened in. Rounded to whole degrees and\n       -- rendered as text so an empty cell means \"no weather\", never a 0.\n       to_char(round(w.temperature_c)::numeric, 'FM9999') || '°' as \"°C\",\n       to_char(round(w.dew_point_c)::numeric, 'FM9999')   || '°' as \"dew °C\",\n       r.indoor                                       as \"treadmill\",\n       (extract(epoch from (r.start_time_local at time zone analysis_tz())) * 1000)::bigint - 60000\n                                                      as \"from_ms\",\n       (extract(epoch from (r.start_time_local at time zone analysis_tz())) * 1000\n        + coalesce(r.moving_duration_s, 0) * 1000)::bigint + 60000\n                                                      as \"to_ms\"\nfrom runs_overview r\n  left join per_run_weather w using (activity_id)\nwhere r.start_time_local is not null\norder by r.start_time_local desc\nlimit 20\n"
+          "rawSql": "select r.activity_id,\n       to_char(r.local_date, 'Dy Mon DD')          as \"date\",\n       round(r.distance_km::numeric, 2)               as \"km\",\n       to_char(make_interval(secs => round(r.avg_pace_s_per_km)), 'FMMI:SS') as \"pace\",\n       round(r.avg_hr_bpm::numeric, 0)                as \"avg HR\",\n       round(r.activity_training_load::numeric, 0)    as \"load\",\n       round(r.drift_pct::numeric, 1)                 as \"drift %\",\n       -- Phase 8: the weather the run happened in. Rounded to whole degrees and\n       -- rendered as text so an empty cell means \"no weather\", never a 0.\n       to_char(round(w.temperature_c)::numeric, 'FM9999') || '°' as \"°C\",\n       to_char(round(w.dew_point_c)::numeric, 'FM9999')   || '°' as \"dew °C\",\n       -- Phase 9: what the watch was told, and what the zones say. Every one of these\n       -- is text so an absent value is an empty cell rather than a 0.\n       coalesce(to_char(round(r.rpe, 1), 'FM990.0'), '')            as \"RPE\",\n       coalesce(r.feel_label, '')                                   as \"Feel\",\n       coalesce(to_char(round(r.session_rpe_load)::numeric, 'FM9999'), '') as \"sRPE (RPE×min)\",\n       coalesce(to_char(round(z2.seconds / 60.0)::numeric, 'FM9999'), '')  as \"Z2 min\",\n       coalesce(to_char(round(z4.seconds / 60.0)::numeric, 'FM9999'), '')  as \"Z4+ min\",\n       r.indoor                                       as \"treadmill\",\n       (extract(epoch from (r.start_time_local at time zone analysis_tz())) * 1000)::bigint - 60000\n                                                      as \"from_ms\",\n       (extract(epoch from (r.start_time_local at time zone analysis_tz())) * 1000\n        + coalesce(r.moving_duration_s, 0) * 1000)::bigint + 60000\n                                                      as \"to_ms\"\nfrom runs_overview r\n  left join per_run_weather w using (activity_id)\n  -- Phase 9: this run's own minutes in zone 2 and in zones 4-5 (not its week's).\n  left join lateral (\n      select sum(case when z.zone = 2 then z.seconds else 0 end) as seconds\n        from run_hr_zones z\n       where z.activity_id = r.activity_id\n  ) z2 on true\n  left join lateral (\n      select sum(case when z.zone >= 4 then z.seconds else 0 end) as seconds\n        from run_hr_zones z\n       where z.activity_id = r.activity_id\n  ) z4 on true\nwhere r.start_time_local is not null\norder by r.start_time_local desc\nlimit 20\n"
         }
       ],
       "fieldConfig": {
@@ -467,6 +467,30 @@
                 "value": "none"
               }
             ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Z2 min"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "m"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Z4+ min"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "m"
+              }
+            ]
           }
         ]
       },
@@ -573,6 +597,157 @@
           "sort": "none"
         }
       }
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Time in zones",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "garmin-pg"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 34
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "garmin-pg"
+          },
+          "format": "time_series",
+          "rawQuery": true,
+          "editorMode": "code",
+          "rawSql": "select (w.week_start::timestamp at time zone analysis_tz()) as time,\n       'Z' || w.zone                                        as metric,\n       w.minutes                                            as value\nfrom weekly_hr_zones w\nwhere (w.week_start::timestamp at time zone analysis_tz()) between $__timeFrom() and $__timeTo()\norder by w.week_start, w.zone\n"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "m",
+          "custom": {
+            "drawStyle": "bars",
+            "lineWidth": 1,
+            "fillOpacity": 80,
+            "showPoints": "never",
+            "spanNulls": true,
+            "axisPlacement": "auto",
+            "axisLabel": "",
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Z0"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#8e8e8e"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Z1"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#73BF69"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Z2"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#FADE2A"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Z3"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#FF9830"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Z4"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#F2495C"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Z5"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#B877D9"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "description": "weekly_hr_zones: minutes in each heart-rate zone per ISO week, stacked. Zones are fractions of analysis_hr_max(), lower bound inclusive; Z0 is below 50 % (walking, warm-up), Z5 is 90 % and up. Treadmill runs count here like any other."
     }
   ],
   "refresh": "5m",

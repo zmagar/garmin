@@ -91,6 +91,9 @@ _ERROR_LIMIT = 300
 #: when a normalize run actually changed one of those tables.
 REFRESH_TARGETS: Mapping[str, tuple[str, ...]] = {
     "run_hr_drift": ("runs", "run_samples"),
+    # Zone seconds come from the samples; the boundaries come from runs.max_hr_bpm
+    # (through analysis_hr_max()), so both tables move the numbers.
+    "run_hr_zones": ("runs", "run_samples"),
     # The fitness estimate aggregates every sample of every outdoor run, and it
     # also reads resting HR (a corrected resting rate re-derives the runs it
     # covers), so all three tables have to trigger a refresh.
