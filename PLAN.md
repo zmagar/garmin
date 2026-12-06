@@ -1,6 +1,6 @@
 # Garmin Runs & Sleep — Build Plan for Coding Agents
 
-**Owner:** Alex · **Host:** `.227` (Debian VM, Docker) · **Status:** v10, 2026-12-01 — Phases 0–8 built and verified live; weather for every outdoor run, heat adjustment off (not significant in this climate)
+**Owner:** Alex · **Host:** `.227` (Debian VM, Docker) · **Status:** v11, 2026-12-06 — Phases 0–9 built and verified live; heart-rate zones match the watch, perceived effort stored per run
 
 ## Goal
 
@@ -406,7 +406,7 @@ garmin/                  # repo root → deployed to /opt/docker/garmin
   raw/  samples/         # git-ignored
 ```
 
-## Phase 9 — Time in heart-rate zones, and perceived effort — built, awaiting verification
+## Phase 9 — Time in heart-rate zones, and perceived effort — built, verified 2026-12-06
 
 > Design, every formula and the exact SQL: `docs/PHASE9_PLAN.md` (approved
 > 2026-12-04). Verification, batch by batch: `docs/PHASE9_VERIFY.md`.
@@ -424,7 +424,8 @@ histories (override set, too few runs, implausibly low, implausibly high, normal
 duplication cannot drift. Lower bounds are inclusive, zone 5 has no ceiling, each sample
 stands for the time to the next one **capped at `hr_zone_gap_cap_s`** (10 s, so a pause
 is not training time) and 5 s for the last, and a sample with no pulse belongs to no zone
-— enforced in a `WHERE`, because a NULL would otherwise fall through the `CASE` into
+— enforced in a `WHERE` *after* the weights are computed: before them, the sample
+ahead of a dropout would stretch over it, and inside the `CASE` a NULL would fall into
 zone 5. A run with an unusable HR_max or no pulse at all gets **no rows**: "we cannot
 say" is not "zero minutes everywhere".
 
@@ -439,6 +440,14 @@ two can be compared as they are). Your real data settled the units: 20 runs betw
 format, fixed calm-to-hot colours) and the recent-runs table gains `RPE`, `Feel`,
 `sRPE (RPE×min)`, `Z2 min` and `Z4+ min` (the run's own minutes); Run detail gains a
 horizontal bar per zone.
+
+**Matched to the watch (`015`).** Garmin Connect's Time in Zones for the 2026-05-22
+threshold run confirmed HR_max 181 (zone 5, 163+ bpm, agreed to the second), but the
+watch's lower zones are not the default percentages: Z1 108–129, Z2 130–147, Z3 148–149,
+Z4 150–162, Z5 163+. `015` sets the five fractions to those bounds over 181, so the
+dashboard and the watch now agree within seconds per zone (16.1 vs 15:56 in Z2, 9.7 vs
+9:41 in Z4 on that run). Feel 50 is "normal", the watch's word. If Garmin re-detects the
+threshold and moves its zones, the five `hr_zone_N_pct` rows are updated to match.
 
 ## Decisions
 
@@ -457,6 +466,11 @@ horizontal bar per zone.
   them: dropping and recreating a materialized view the Phase 7 oracle measures is risk
   without benefit. Drift is caught by tests instead (five fixture histories), and moving
   the matview onto the shared function is a later cleanup in its own migration.
+- 2026-12-06 — **Zones follow the watch, not a textbook.** The dashboard is read beside
+  the watch and Garmin Connect, so the same run must land in the same zone everywhere.
+  The textbook 50–90 % model put a 150-bpm threshold run's warm-up minutes in Z4 where
+  the watch says Z2. The arithmetic tests still pin 50–90 %: they test how a zone minute
+  is counted, not where the edges sit.
 - 2026-12-04 — **Zone seconds are capped, not interpolated.** A sample stands for the
   time until the next one, at most `hr_zone_gap_cap_s` (10 s); the closing sample stands
   for 5 s. A pause, a lost strap or a traffic light is not training time.
