@@ -314,18 +314,20 @@ class DerivationDriftTests(ZonesCase):
         for index, max_hr in enumerate(max_hrs):
             self.add_run(1000 + index, self.evening() + timedelta(days=index), max_hr_bpm=max_hr)
 
-    def add_steady_window(self, activity_id, *, start_s=300, speed=3.0, hr=150.0,
-                          samples=12, step_s=5):
-        """One 60-second steady window, with distance and altitude.
+    def add_steady_minutes(self, activity_id, *, minutes=7, start_s=300, speed=3.0,
+                           hr=150.0, step_s=5):
+        """``minutes`` of continuous steady running, with distance and altitude.
 
-        ``add_samples`` writes speed only, which is enough for the zone arithmetic but
-        cannot produce a fitness estimate: 009 requires an altitude on every sample (a
-        grade needs it) and a distance to measure it over. This is the smallest fixture
-        that passes those gates.
+        ``add_samples`` writes speed only, enough for the zone arithmetic but not for a
+        fitness estimate: 009 needs a distance and an altitude on **every** sample (a
+        grade is a slope of one over the other), and `fitness_min_windows` is **5**, so a
+        single window publishes nothing. Seven minutes from the 300 s warm-up is seven
+        valid 60-second windows; the full gate table is in
+        tests/test_fitness_migration_live.py's ``add_steady_minutes``.
         """
         rows = []
         distance, altitude = 0.0, 100.0
-        for index in range(samples):
+        for index in range(minutes * 60 // step_s + 1):
             rows.append((activity_id, start_s + index * step_s, round(hr), speed,
                          distance, altitude, "test"))
             distance += speed * step_s
@@ -414,8 +416,8 @@ class DerivationDriftTests(ZonesCase):
         """
         self.add_history([150 + index % 40 for index in range(25)] + [191, 189])
         self.add_resting_hr(27)
-        # run 1000 is one of the history runs; give it a window the gates accept.
-        self.add_steady_window(1000)
+        # run 1000 is one of the history runs; give it seven windows the gates accept.
+        self.add_steady_minutes(1000)
         self.refresh()
 
         estimated = self.scalar(

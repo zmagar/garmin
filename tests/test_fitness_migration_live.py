@@ -97,16 +97,38 @@ def add_resting_week(conn, day: date) -> None:
         )
 
 
-def add_window(conn, activity_id: int, *, start_s: int = 300, speed: float = 3.0,
-               hr: int = 150, samples: int = 12, step_s: int = 5) -> None:
-    """One steady 60-second window with distance and altitude on every sample.
+def add_steady_minutes(conn, activity_id: int, *, minutes: int = 7,
+                       start_s: int = 300, speed: float = 3.0, hr: int = 150,
+                       step_s: int = 5) -> None:
+    """``minutes`` of continuous steady running, with distance and altitude throughout.
 
-    009's gates need both: a grade is a slope of altitude over distance, so a sample
-    without either drops the whole window. Speed is constant and HR has no spread, so
-    the CV and HR-range gates pass for a reason rather than by luck.
+    Not "one window": `fitness_min_windows` is **5**, so a single 60-second window gives
+    `valid_windows = 1` and 009 publishes no estimate at all — the run comes out with
+    `skipped_reason = 'not enough steady windows'` and the snapshot compares nothing.
+    Seven minutes from 300 s (the warm-up) is samples at 300, 305 ... 720 s, which is
+    windows 5..12; the last one holds a single sample and is dropped, so **7** valid
+    windows (each with 12 of its 13 five-second samples).
+
+    Every gate a valid window has to pass, and how this meets it:
+
+    | `analysis_config` key | value | here |
+    |---|---|---|
+    | `fitness_warmup_s` | 300 | first sample at 300 s |
+    | `fitness_window_min_samples` | 10 | 12 samples per window |
+    | `fitness_window_span_s` | 50 | 55 s per window |
+    | `fitness_min_distance_m` | 50 | 165 m per window (3 m/s x 55 s) |
+    | `fitness_speed_min/max_m_per_s` | 2.2 / 6.0 | 3.0 |
+    | `fitness_speed_cv_max` | 0.05 | constant speed, CV 0 |
+    | `fitness_hr_range_max_bpm` | 8 | constant HR, span 0 |
+    | `fitness_grade_min/max` | -0.02 / 0.15 | 0.25 m per 15 m = 0.0167 |
+    | `fitness_hrr_min/max` | 0.55 / 0.85 | (150-50)/(185-50) = 0.741 |
+    | `fitness_min_windows` | 5 | 7 windows |
+
+    and altitude, heart rate and speed are present on **every** sample, which 009 checks
+    before it will compute a grade or an intensity.
     """
     rows, distance, altitude = [], 0.0, 100.0
-    for index in range(samples):
+    for index in range(minutes * 60 // step_s + 1):
         rows.append((activity_id, start_s + index * step_s, hr, speed, distance,
                      altitude, "migration"))
         distance += speed * step_s
@@ -120,17 +142,37 @@ def add_window(conn, activity_id: int, *, start_s: int = 300, speed: float = 3.0
                 copy.write_row(row)
 
 
-def snapshot(conn, relation: str) -> tuple[list[str], list[tuple[str, ...]]]:
-    """Column names and every row, values as text, in primary-key order.
+def column_types(conn, relation: str) -> list[tuple[str, str]]:
+    """``[(column, its type as Postgres spells it)]``, in column order.
 
-    ``str()`` on every value keeps a numeric from being compared as a float and a date
-    from being compared as a datetime: this is about *identical*, not *close*.
+    Recreating a materialized view is exactly where a column quietly changes type --
+    014's ``analysis_hr_max()`` returns ``numeric`` where 009's CTE handed a ``smallint``
+    through a ``coalesce`` -- so the type is part of what "identical" means here.
+    """
+    return [
+        (name, type_)
+        for name, type_ in conn.execute(
+            "select a.attname, format_type(a.atttypid, a.atttypmod)"
+            "  from pg_attribute a"
+            " where a.attrelid = %s::regclass and a.attnum > 0 and not a.attisdropped"
+            " order by a.attnum",
+            (relation,),
+        ).fetchall()
+    ]
+
+
+def snapshot(conn, relation: str) -> tuple[list[tuple[str, str]], list[tuple[str, ...]]]:
+    """Column types, and every row with values as text, in primary-key order.
+
+    ``str()`` on every value is deliberate: it keeps a ``numeric`` from being compared as
+    a float and a date from being compared as a datetime, and it exposes a scale change
+    (185 vs 185.0) that a float comparison would hide. This is about *identical*, not
+    *close*.
     """
     with conn.cursor() as cur:
         cur.execute(f"select * from {relation} order by 1")
-        names = [column.name for column in cur.description]
         rows = [tuple(str(value) for value in row) for row in cur.fetchall()]
-    return names, rows
+    return column_types(conn, relation), rows
 
 
 @live_test
@@ -161,9 +203,11 @@ class SharedHrMaxTests(unittest.TestCase):
         #    with vo2max_est NULL -- which would have made this whole comparison compare
         #    nothing but skipped rows. These are the four things it lacked, and the first
         #    CI run of this test found that out the hard way:
-        #      * >= fitness_hr_max_min_runs (20) runs carrying a max heart rate,
+        #      * >= fitness_hr_max_min_runs (20) runs carrying a max heart rate --
+        #        22 are seeded so the gate is passed with something to spare,
         #      * resting heart rates in the 7 days before each run (rest_days >= 3),
-        #      * steady windows with distance AND altitude on every sample,
+        #      * >= fitness_min_windows (5) valid 60 s windows per run, with distance and
+        #        altitude on every sample,
         #      * an intensity inside fitness_hrr_min..max -- see HR_MAX above.
         cls.first = date(2026, 1, 5)
         for index in range(22):
@@ -172,7 +216,7 @@ class SharedHrMaxTests(unittest.TestCase):
         cls.estimated_ids = (7000, 7001)
         for activity_id, offset in ((7000, 0), (7001, 1)):
             add_resting_week(cls.conn, cls.first + timedelta(days=offset))
-            add_window(cls.conn, activity_id)
+            add_steady_minutes(cls.conn, activity_id)
         cls.conn.commit()
         cls.conn.execute("refresh materialized view fitness_estimate")
         cls.conn.commit()
@@ -216,11 +260,21 @@ class SharedHrMaxTests(unittest.TestCase):
     def test_the_snapshot_covers_the_estimated_rows(self):
         """A row-for-row comparison over a table of NULLs proves nothing; this is the
         assertion that keeps the one above from becoming that again."""
-        names, rows = self.before["fitness_estimate"]
-        column = names.index("vo2max_est")
+        types, rows = self.before["fitness_estimate"]
+        column = [name for name, _ in types].index("vo2max_est")
         estimated = [row for row in rows if row[column] != "None"]
         self.assertEqual(len(estimated), len(self.estimated_ids))
         self.assertEqual(len(rows), len(self.after["fitness_estimate"][1]))
+
+    def test_every_column_keeps_its_type(self):
+        """Named separately from the row comparison, so a type change reads as one."""
+        for relation in ("fitness_estimate", "fitness_trend"):
+            with self.subTest(relation):
+                self.assertEqual(
+                    self.after[relation][0], self.before[relation][0],
+                    f"{relation}: a column's type changed, which is a behaviour change "
+                    f"for every client that reads it",
+                )
 
     def test_fitness_estimate_is_identical_row_for_row(self):
         self.assertEqual(self.after["fitness_estimate"], self.before["fitness_estimate"])
