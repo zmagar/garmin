@@ -81,14 +81,15 @@ per_run as (
            -- it was to duplicate the derivation this migration exists to remove. The
            -- question it answered ("did the override win?") is analysis_cfg's to answer.
            --
-           -- The casts are not decoration. 009's column came out as numeric with a scale
-           -- of 0 and printed '185'; the function's numeric arrives with a scale of 1 and
-           -- printed '185.0', which is the same quantity and a different stored row. The
-           -- inner cast pins the scale at 0 (HR_max is a whole number of beats), the
-           -- outer one drops the typmod again so the column's type is still plain
-           -- `numeric`. tests/test_fitness_migration_live.py compares value AND type of
-           -- every column for exactly this reason.
-           (h.hr_max_bpm::numeric(20, 0))::numeric
+           -- The cast is not decoration. 009's column was **double precision** and printed
+           -- '185.0'; analysis_hr_max() returns numeric, which printed '185' -- the same
+           -- quantity, a different stored row, and a different type for everything that
+           -- reads the table. Casting back to double precision restores both. Measured,
+           -- not guessed: tests/test_fitness_migration_live.py compares the type
+           -- (pg_attribute/format_type) and the text of every column on every row before
+           -- and after this migration, and the first run of that comparison is what found
+           -- this.
+           h.hr_max_bpm::double precision
       from (select runs.*, runs.start_time_local::date as local_date from runs) r  -- runs has no local_date column
      cross join cfg c
      cross join lateral (select analysis_hr_max() as hr_max_bpm) h
