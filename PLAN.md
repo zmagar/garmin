@@ -449,6 +449,29 @@ dashboard and the watch now agree within seconds per zone (16.1 vs 15:56 in Z2, 
 9:41 in Z4 on that run). Feel 50 is "normal", the watch's word. If Garmin re-detects the
 threshold and moves its zones, the five `hr_zone_N_pct` rows are updated to match.
 
+## Phase 10 — CI on every push, then the deferred cleanups — Part A verified 2026-12-05
+
+> Design: `docs/PHASE10_PLAN.md`. Batches to run: `docs/PHASE10_VERIFY.md`.
+
+The whole suite used to run against a real Postgres only when someone ran it by hand;
+231 of 963 tests skipped offline, and several real bugs in Phases 8–9 were caught only by
+that manual run. `.github/workflows/ci.yml` now runs every push and pull request against a
+`postgres:16` service, on the same Python version the container ships (3.12), with the
+pinned requirements, and enforces that **exactly two** tests skip — the two "the library IS
+installed, so the missing-library path cannot run" complements. The skipped ids come from
+`unittest`'s result object (`.github/run_tests.py`), not from parsing the verbose log, and
+`.github/check_skips.py` fails in both directions: an unexpected skip, and an allowed one
+that did **not** skip, which would mean a dependency failed to install. `promtool` runs the
+rules and the promtool test file at the same version `.244` loads (3.16.0), even when the
+suite fails, and the tarball is checked against the release's `sha256sums.txt`.
+
+Part B retires the duplication Phase 9 left behind: `016_fitness_shared_hr_max.sql` recreates
+`fitness_estimate` on `analysis_hr_max()` / `analysis_hr_max_ok()`, so one HR_max derivation
+exists instead of two. The migration must leave every published number identical, and that is
+checked two ways — the Phase 7 oracle unchanged, and a live test that snapshots every column
+of `fitness_estimate` and `fitness_trend` before and after `016` is applied to a database
+seeded with the oracle's own fixture.
+
 ## Decisions
 
 - 2026-11-09 — Use Garmin's official Python client instead of a hand-written one.
@@ -460,6 +483,14 @@ threshold and moves its zones, the five `hr_zone_N_pct` rows are updated to matc
   `activities`, `runs`, `run_laps`, `run_samples` (+ `normalize_state`), keyed on
   the natural keys `PLAN.md` listed; `loaded_at` is the last time the row
   *changed*, which is what makes a re-run a no-op.
+- 2026-12-05 — **CI is the mergeability gate.** A branch is mergeable only when CI is green
+  on its last commit — that is `CONTRIBUTING.md`'s first rule, and the branch-protection
+  setting stands in for it where the repository plan allows. The skip contract is a set, not
+  a count: a new phase adds tests freely, but a third skip fails the run.
+- 2026-12-05 — **`fitness_estimate` moves onto `analysis_hr_max()`.** The two-copies-for-now
+  decision from 2026-12-04 is closed: the derivation lives in the functions, the matview
+  reads them, and `hr_max_derived_bpm` — never published, and only nameable by duplicating
+  the derivation — is gone with them.
 - 2026-12-04 — **One HR_max, two copies of its SQL, for now.** Phase 9's zone model needs
   the same HR_max the fitness estimate derives, so it is published as
   `analysis_hr_max()` / `analysis_hr_max_ok()`. `009_fitness.sql` was *not* moved onto

@@ -176,9 +176,10 @@ grep -n '^psql ' docs/PHASE9_VERIFY.md | head -3      # the shell function is de
 grep -n 'docker compose run --rm -e GARMIN_TEST_PG=1' docs/PHASE8_VERIFY.md docs/PHASE9_VERIFY.md
 ```
 
-Expected: the first command's lines work once the `psql()` function from the top of the doc
-has been pasted; the second shows `-v "$PWD:/app:ro"` in both files (Phase 8's single
-`-v "$PWD/tests:/app/tests:ro"` is the one that mounted too little).
+Expected: the first command's lines work once the `psql()` function at the top of that doc
+has been pasted exactly once; the second shows `-v "$PWD:/app:ro"` in both files (Phase 8's
+single `-v "$PWD:/app/tests:ro"` was the one that mounted too little). `docs/PHASE3_VERIFY.md`
+now names `prom/prometheus:v3.16.0`, the same promtool CI downloads and `.244` runs.
 
 ---
 

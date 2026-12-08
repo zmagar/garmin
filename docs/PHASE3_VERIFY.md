@@ -466,7 +466,7 @@ Run this from the repo (or copy `monitoring/` over first):
 
 ```bash
 docker run --rm -v "$PWD/monitoring:/m:ro" --entrypoint promtool \
-  prom/prometheus:v3.5.0 test rules /m/garmin-rules.test.yml
+  prom/prometheus:v3.16.0 test rules /m/garmin-rules.test.yml
 ```
 
 ```

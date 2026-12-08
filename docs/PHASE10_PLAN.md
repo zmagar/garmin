@@ -693,9 +693,9 @@ Two shapes, both from transcripts of what actually worked on `.227`:
    One edit in `docs/PHASE8_VERIFY.md` (line 166), and `docs/PHASE9_VERIFY.md` already
    uses `$PWD:/app:ro` — it is the reference for the form.
 
-3. **One version, not two.** `docs/PHASE3_VERIFY.md` line 469 pins
-   `prom/prometheus:v3.5.0` for its `promtool test rules` line. With CI at 3.16.0 (D5, the
-   version `.244` reports) the doc is updated to `v3.16.0`, so the repo names one version.
+3. **One version, not two.** `docs/PHASE3_VERIFY.md` line 469 pinned
+   `prom/prometheus:v3.5.0` for its `promtool test rules` line; it is `v3.16.0` now, the
+   version `.244` reports (D5) and the one CI downloads, so the repo names one version.
 
 ## 13. Part B verify, on `.227`
 

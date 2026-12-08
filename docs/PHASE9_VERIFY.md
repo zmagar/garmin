@@ -7,7 +7,12 @@ on `.244` (and on your desktop for the `scp`).
 every expected value below is a prediction: if one disagrees with what you see, the
 prediction is the thing that is wrong, and the batch says which file to look at.
 
-`docker compose exec -T db psql -U garmin` is abbreviated below as `psql`.
+Every `psql` below is this shell function — paste it once per shell, then the lines work
+as written:
+
+```bash
+psql() { docker compose exec -T db psql -U garmin "$@"; }
+```
 
 ---
 
@@ -18,8 +23,7 @@ cd /opt/docker/garmin
 git fetch && git switch phase-9-zones-effort && git pull
 docker compose build
 docker compose run --rm collector migrate
-# The database runs in the `db` container; every `psql` below goes through it.
-psql() { docker compose exec -T db psql -U garmin "$@"; }
+# `psql` is the shell function from the top of this document; paste it once per shell.
 ```
 
 Expected:

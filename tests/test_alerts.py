@@ -206,11 +206,16 @@ class PromtoolTestFileTests(unittest.TestCase):
         self.assertIn("eval_time: 52h", self.tests)      # 51 h stale -> firing
 
     def test_the_verify_doc_runs_it(self):
-        doc = (
-            Path(__file__).resolve().parent.parent / "docs" / "PHASE3_VERIFY.md"
-        ).read_text(encoding="utf-8")
+        root = Path(__file__).resolve().parent.parent
+        doc = (root / "docs" / "PHASE3_VERIFY.md").read_text(encoding="utf-8")
         self.assertIn("test rules /m/garmin-rules.test.yml", doc)
-        self.assertIn("prom/prometheus:v3.5.0", doc)
+        # One version in the repo: the doc names the same promtool that CI downloads and
+        # that .244 runs. Read from ci.yml rather than typed twice, so the two cannot
+        # drift back apart.
+        workflow = (root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        version = re.search(r"^\s+version=(\d+\.\d+\.\d+)$", workflow, re.MULTILINE)
+        self.assertIsNotNone(version, "ci.yml has no promtool version pin")
+        self.assertIn(f"prom/prometheus:v{version.group(1)}", doc)
 
 
 class InstallDocsTests(unittest.TestCase):
