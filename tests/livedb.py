@@ -179,7 +179,16 @@ class LiveDatabaseCase(unittest.TestCase):
             cls.conn.close()
 
         cls.addClassCleanup(close)
-        cls.applied, cls.skipped = db.migrate(cls.conn)
+        # grafana_ro is a CLUSTER-wide role: 002_grafana_ro.sql creates it without a
+        # password and `migrate` gives it one from the environment. On .227 the real
+        # `migrate` had already done that, which is why the tests passed there while
+        # never setting it here. On a brand-new cluster (CI) the role would have no
+        # password, so every ``connect_as(..., "grafana_ro", ...)`` test would ERROR
+        # with "password authentication failed" instead of skipping.
+        cls.applied, cls.skipped = db.migrate(
+            cls.conn,
+            grafana_ro_password=os.environ.get("GRAFANA_RO_PASSWORD", "").strip() or None,
+        )
 
     @property
     def scratch_settings(self) -> DbSettings:

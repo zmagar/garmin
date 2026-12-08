@@ -1,0 +1,113 @@
+name: CI
+
+# Every push, every pull request. Nothing here touches .227 or .244: the tests build their
+# own database in a service container, and the only outbound request is the GitHub release
+# download for promtool.
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  suite:
+    name: Suite against Postgres 16
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          # The image's POSTGRES_USER is a superuser, which the tests need: livedb.py
+          # creates and drops one scratch database per test class. The collector on .227
+          # does not run as a superuser.
+          POSTGRES_USER: garmin
+          # A throwaway password. It guards nothing: an ephemeral database inside an
+          # ephemeral runner, with no route in from outside. The real password lives in
+          # .env on .227 and is never committed.
+          POSTGRES_PASSWORD: ci-throwaway-password
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U garmin -d postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    env:
+      # The views must not depend on the runner's zone. If one does, that is a bug to
+      # report, not something to paper over with a different TZ here.
+      TZ: UTC
+      GARMIN_TEST_PG: "1"
+      PGHOST: 127.0.0.1
+      PGPORT: "5432"
+      PGUSER: garmin
+      PGPASSWORD: ci-throwaway-password
+      # livedb.py connects to this to CREATE/DROP the scratch databases.
+      PGDATABASE: postgres
+      # Set, so the grafana_ro tests RUN instead of skipping. Throwaway, cluster-local,
+      # and passed to the scratch migrate so the role really has this password.
+      GRAFANA_RO_PASSWORD: ci-throwaway-grafana-password
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install the pinned requirements
+        # The pins, and nothing else: a version change is a decision reviewed in a phase,
+        # not something a workflow upgrades quietly.
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Repo hygiene
+        # The same check as CONTRIBUTING.md's pre-commit line, on the index: health data,
+        # dumps, logs and secrets must never be in `git ls-files`.
+        run: |
+          bad=$(git ls-files \
+                  | grep -E '(^|/)(samples|raw|backups)/|(^|/)\.env$|\.log$' || true)
+          if [ -n "$bad" ]; then
+            echo "::error::these files must never be committed:"
+            echo "$bad"
+            exit 1
+          fi
+
+      - name: The whole suite, with the skip contract
+        # .github/run_tests.py is `unittest discover -v` plus the contract, read from the
+        # result object rather than parsed out of the log. It exits non-zero on a failure,
+        # an error, or a skip that is not one of the two by-design complements.
+        run: python .github/run_tests.py
+
+      - name: promtool, on the rules
+        run: |
+          set -euo pipefail
+          # The version that actually loads these rules: .244 runs promtool 3.16.0
+          # (revision e2e28ad) and its image is pinned to prom/prometheus:v3.16.0.
+          version=3.16.0
+          base="https://github.com/prometheus/prometheus/releases/download/v${version}"
+          file="prometheus-${version}.linux-amd64.tar.gz"
+          curl -fsSLo "/tmp/${file}"         "${base}/${file}"
+          curl -fsSLo /tmp/sha256sums.txt    "${base}/sha256sums.txt"
+          # A checksum mismatch fails the job: a truncated or tampered tarball is worse
+          # than no rules check at all.
+          ( cd /tmp && grep " ${file}\$" sha256sums.txt | sha256sum -c - )
+          mkdir -p /tmp/prometheus
+          tar -xzf "/tmp/${file}" -C /tmp/prometheus --strip-components=1
+          /tmp/prometheus/promtool --version
+          /tmp/prometheus/promtool check rules monitoring/garmin-rules.yml
+          # The promtool test file is the one thing tests/yamlmini.py cannot read (it
+          # rejects flow collections on purpose), so this is where the 13 expected alerts
+          # are executed for real.
+          /tmp/prometheus/promtool test rules monitoring/garmin-rules.test.yml
