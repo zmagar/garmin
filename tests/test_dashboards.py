@@ -391,6 +391,12 @@ class ZonePanelTests(unittest.TestCase):
                             for o in p["fieldConfig"]["overrides"]}
         self.assertEqual(colour(panel), colour(weekly))
 
+    def test_the_run_detail_bars_show_one_decimal(self):
+        """0.3 min, not 0.300: the SQL already rounds to one place, and a bar that
+        disagrees with the table beside it reads as a different number."""
+        panel = self.panel(self.detail, "Time in zones")
+        self.assertEqual(panel["fieldConfig"]["defaults"]["decimals"], 1)
+
     def test_the_run_detail_bars_are_horizontal_and_start_at_zero(self):
         panel = self.panel(self.detail, "Time in zones")
         self.assertEqual(panel["options"]["orientation"], "horizontal")
