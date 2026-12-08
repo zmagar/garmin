@@ -87,6 +87,7 @@ class LiveDatabaseTests(LiveDatabaseCase):
                 "013_strain_hrv_threshold",
                 "014_hr_zones_effort",
                 "015_zones_match_watch",
+                "016_fitness_shared_hr_max",
             ],
         )
         self.assertEqual(self.skipped, [])
