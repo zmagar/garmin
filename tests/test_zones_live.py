@@ -25,21 +25,9 @@ from tests.livedb import LiveDatabaseCase, connect_as
 
 LA = ZoneInfo("America/Los_Angeles")
 
-#: `009_fitness.sql`'s derivation, copied verbatim so the drift test compares the
-#: function with the matview's own SQL rather than with a paraphrase of it.
-DERIVATION = """
-select coalesce(
-           nullif(analysis_cfg('fitness_hr_max_bpm'), 0),
-           case when h.runs_with_max_hr >= analysis_cfg('fitness_hr_max_min_runs')
-                then h.hr_max_bpm end
-       ) as hr_max_bpm
-  from (
-      select (array_agg(max_hr_bpm order by max_hr_bpm desc))[2] as hr_max_bpm,
-             count(*)                                            as runs_with_max_hr
-        from runs
-       where max_hr_bpm is not null
-  ) h
-"""
+# Phase 10: the embedded copy of 009's `hr_max_history` CTE is gone. 016 put
+# `fitness_estimate` itself on `analysis_hr_max()` / `analysis_hr_max_ok()`, so there is
+# one derivation in the database and nothing left to compare against a paraphrase.
 
 
 class ZonesCase(LiveDatabaseCase):
@@ -340,44 +328,41 @@ class DerivationDriftTests(ZonesCase):
         self.conn.commit()                           # refresh_views reads on its own connection
 
     def verdict(self):
-        """``(analysis_hr_max(), analysis_hr_max_ok(), the CTE's value)``."""
+        """``(analysis_hr_max(), analysis_hr_max_ok())``."""
         return (
             self.scalar("select analysis_hr_max()"),
             self.scalar("select analysis_hr_max_ok()"),
-            self.scalar(DERIVATION),
         )
 
     def test_normal_history_takes_the_second_highest(self):
         self.add_history([150 + index % 40 for index in range(25)] + [191, 189])
-        value, ok, derived = self.verdict()
+        value, ok = self.verdict()
         self.assertEqual(value, 189.0)               # not the 191 spike
-        self.assertEqual(value, derived)
         self.assertIs(ok, True)
 
     def test_the_override_wins(self):
         self.add_history([150 + index % 40 for index in range(25)] + [191, 189])
         self.set_config(fitness_hr_max_bpm=185)
-        value, ok, derived = self.verdict()
-        self.assertEqual((value, derived), (185.0, 185.0))
+        value, ok = self.verdict()
+        self.assertEqual(value, 185.0)
         self.assertIs(ok, True)
 
     def test_fewer_runs_than_the_minimum_gives_no_value(self):
         self.add_history([191, 189, 187])
-        value, ok, derived = self.verdict()
+        value, ok = self.verdict()
         self.assertIsNone(value)
-        self.assertIsNone(derived)
         self.assertIs(ok, False)
 
     def test_an_implausibly_low_history_fails_the_gate_but_still_derives(self):
         self.add_history([120] * 25)
-        value, ok, derived = self.verdict()
-        self.assertEqual((value, derived), (120.0, 120.0))
+        value, ok = self.verdict()
+        self.assertEqual(value, 120.0)
         self.assertIs(ok, False)                     # below fitness_hr_max_min_bpm = 150
 
     def test_an_implausibly_high_history_fails_the_gate_but_still_derives(self):
         self.add_history([240] * 25)
-        value, ok, derived = self.verdict()
-        self.assertEqual((value, derived), (240.0, 240.0))
+        value, ok = self.verdict()
+        self.assertEqual(value, 240.0)
         self.assertIs(ok, False)                     # above fitness_hr_max_max_bpm = 210
 
     def test_the_verdict_matches_the_matviews_skipped_reasons(self):
@@ -390,6 +375,21 @@ class DerivationDriftTests(ZonesCase):
             "select distinct skipped_reason from fitness_estimate")}
         self.assertEqual(reasons, {"implausible max HR"})
         self.assertIs(self.scalar("select analysis_hr_max_ok()"), False)
+
+    def test_the_published_hr_max_is_the_functions_value(self):
+        """016 made this true by construction; the assertion is what would catch a later
+        migration quietly reintroducing a private copy."""
+        self.add_history([150 + index % 40 for index in range(25)] + [191, 189])
+        self.add_resting_hr(27)
+        self.refresh()
+        disagreeing = self.scalar(
+            "select count(*) from fitness_estimate"
+            " where hr_max_bpm is distinct from analysis_hr_max()"
+        )
+        self.assertEqual(disagreeing, 0)
+        self.assertEqual(
+            self.scalar("select distinct hr_max_bpm from fitness_estimate"), 189.0
+        )
 
     def test_a_plausible_history_passes_the_matviews_hr_gates_too(self):
         """The other side of the same verdict: with a usable HR_max the matview gets
