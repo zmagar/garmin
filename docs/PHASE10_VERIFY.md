@@ -146,11 +146,21 @@ psql -c "select has_table_privilege('grafana_ro','fitness_estimate','select') as
                 has_table_privilege('grafana_ro','fitness_trend_adj','select') as trend_adj;"
 psql -c "select (select analysis_hr_max()) as hr_max,
                 (select count(*) from fitness_estimate
-                  where hr_max_bpm is distinct from analysis_hr_max()) as rows_disagreeing;"
+                  where vo2max_est is not null
+                    and hr_max_bpm is distinct from analysis_hr_max()) as rows_disagreeing,
+                (select count(*) from fitness_estimate
+                  where vo2max_est is not null) as rows_estimated;"
 ```
 
 Expected: `fitness_estimate_activity_id_idx`; **14** (13 column comments + the matview
-comment); four `t`; `rows_disagreeing = 0`.
+comment); four `t`; `rows_disagreeing = 0` — and `rows_estimated > 0`, because a
+comparison over zero rows would pass while proving nothing.
+
+The `vo2max_est is not null` filter is not cosmetic: `fitness_estimate.hr_max_bpm` is the
+max over the run's *valid windows*, so a run with no valid window carries NULL there even
+though `analysis_hr_max()` is not NULL. NULL is "distinct from" every value, so without
+the filter those runs count as disagreements (27 of them, which is exactly what the first
+CI run reported).
 
 ```bash
 docker compose run --rm -e GARMIN_TEST_PG=1 -v "$PWD:/app:ro" --entrypoint python collector \

@@ -314,6 +314,31 @@ class DerivationDriftTests(ZonesCase):
         for index, max_hr in enumerate(max_hrs):
             self.add_run(1000 + index, self.evening() + timedelta(days=index), max_hr_bpm=max_hr)
 
+    def add_steady_window(self, activity_id, *, start_s=300, speed=3.0, hr=150.0,
+                          samples=12, step_s=5):
+        """One 60-second steady window, with distance and altitude.
+
+        ``add_samples`` writes speed only, which is enough for the zone arithmetic but
+        cannot produce a fitness estimate: 009 requires an altitude on every sample (a
+        grade needs it) and a distance to measure it over. This is the smallest fixture
+        that passes those gates.
+        """
+        rows = []
+        distance, altitude = 0.0, 100.0
+        for index in range(samples):
+            rows.append((activity_id, start_s + index * step_s, round(hr), speed,
+                         distance, altitude, "test"))
+            distance += speed * step_s
+            altitude += 0.25
+        with self.conn.cursor() as cur:
+            with cur.copy(
+                "copy run_samples (activity_id, t_s, hr_bpm, speed_m_per_s, distance_m, "
+                "altitude_m, source_file) from stdin"
+            ) as copy:
+                for row in rows:
+                    copy.write_row(row)
+        self.conn.commit()
+
     def add_resting_hr(self, days):
         """Resting HR from 10 days before the first run to after the last, so
         fitness_estimate's first gate ('no resting heart rate') passes and the HR_max
@@ -378,17 +403,39 @@ class DerivationDriftTests(ZonesCase):
 
     def test_the_published_hr_max_is_the_functions_value(self):
         """016 made this true by construction; the assertion is what would catch a later
-        migration quietly reintroducing a private copy."""
+        migration quietly reintroducing a private copy.
+
+        Only rows with an estimate are compared: ``fitness_estimate.hr_max_bpm`` is the
+        max over the run's *valid windows*, so a run with no valid window carries NULL
+        there even though ``analysis_hr_max()`` is not NULL -- NULL is "distinct from"
+        everything, and comparing it would count the unestimated rows as disagreements.
+        One steady window is seeded so the comparison is over something, and the count of
+        such rows is asserted, so the test cannot pass on an empty set.
+        """
         self.add_history([150 + index % 40 for index in range(25)] + [191, 189])
         self.add_resting_hr(27)
+        # run 1000 is one of the history runs; give it a window the gates accept.
+        self.add_steady_window(1000)
         self.refresh()
-        disagreeing = self.scalar(
-            "select count(*) from fitness_estimate"
-            " where hr_max_bpm is distinct from analysis_hr_max()"
+
+        estimated = self.scalar(
+            "select count(*) from fitness_estimate where vo2max_est is not null"
         )
-        self.assertEqual(disagreeing, 0)
+        self.assertGreater(estimated, 0, "no estimate was published, so this proves nothing")
         self.assertEqual(
-            self.scalar("select distinct hr_max_bpm from fitness_estimate"), 189.0
+            self.scalar(
+                "select count(*) from fitness_estimate"
+                " where vo2max_est is not null"
+                "   and hr_max_bpm is distinct from analysis_hr_max()"
+            ),
+            0,
+        )
+        self.assertEqual(
+            self.scalar(
+                "select distinct hr_max_bpm from fitness_estimate"
+                " where vo2max_est is not null"
+            ),
+            189.0,
         )
 
     def test_a_plausible_history_passes_the_matviews_hr_gates_too(self):

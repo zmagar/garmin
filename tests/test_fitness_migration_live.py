@@ -22,8 +22,9 @@ import shutil
 import tempfile
 import unittest
 from dataclasses import replace
-from datetime import timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from collector import db
 from collector.config import DbSettings
@@ -34,7 +35,6 @@ from tests.livedb import (
     drop_scratch_database,
     live_test,
 )
-from tests.test_views_oracle import FIRST_DAY, generate, load
 
 #: What the migration's header says reads `fitness_estimate`.
 DEPENDENTS = {"fitness_trend", "fitness_estimate_adj", "fitness_trend_adj"}
@@ -58,6 +58,66 @@ with recursive dep as (
 )
 select distinct relname from dep order by 1
 """
+
+
+LA = ZoneInfo("America/Los_Angeles")
+UTC = ZoneInfo("UTC")
+
+#: Enough runs for the derivation (`fitness_hr_max_min_runs` = 20) and inside the
+#: plausible band (150..210). The value matters: with HR_max 185 and a resting rate of
+#: 50, the seeded window's intensity is (150-50)/(185-50) = 0.74, inside
+#: fitness_hrr_min..max, so the window really is estimated.
+HR_MAX = 185
+RESTING_HR = 50
+
+
+def day_moment(day: date) -> datetime:
+    return datetime.combine(day, time(9, 0), tzinfo=LA)
+
+
+def add_run(conn, activity_id: int, day: date) -> None:
+    moment = day_moment(day)
+    conn.execute(
+        "insert into runs (activity_id, type_key, indoor, start_time, start_time_local,"
+        " duration_s, moving_duration_s, distance_m, max_hr_bpm, avg_speed_m_per_s,"
+        " source_file)"
+        " values (%s, 'running', false, %s, %s, 3600, 3600, 10000, %s, 3.0, 'migration')",
+        (activity_id, moment.astimezone(UTC), moment.replace(tzinfo=None), HR_MAX),
+    )
+
+
+def add_resting_week(conn, day: date) -> None:
+    """The 7 days before a run: 009 needs `fitness_rest_days_min` (3) of them, and the
+    window is [local_date - 7, local_date - 1]."""
+    for offset in range(1, 8):
+        conn.execute(
+            "insert into wellness_daily (date, resting_hr_bpm, source_file)"
+            " values (%s, %s, 'migration') on conflict (date) do nothing",
+            (day - timedelta(days=offset), RESTING_HR),
+        )
+
+
+def add_window(conn, activity_id: int, *, start_s: int = 300, speed: float = 3.0,
+               hr: int = 150, samples: int = 12, step_s: int = 5) -> None:
+    """One steady 60-second window with distance and altitude on every sample.
+
+    009's gates need both: a grade is a slope of altitude over distance, so a sample
+    without either drops the whole window. Speed is constant and HR has no spread, so
+    the CV and HR-range gates pass for a reason rather than by luck.
+    """
+    rows, distance, altitude = [], 0.0, 100.0
+    for index in range(samples):
+        rows.append((activity_id, start_s + index * step_s, hr, speed, distance,
+                     altitude, "migration"))
+        distance += speed * step_s
+        altitude += 0.25
+    with conn.cursor() as cur:
+        with cur.copy(
+            "copy run_samples (activity_id, t_s, hr_bpm, speed_m_per_s, distance_m,"
+            " altitude_m, source_file) from stdin"
+        ) as copy:
+            for row in rows:
+                copy.write_row(row)
 
 
 def snapshot(conn, relation: str) -> tuple[list[str], list[tuple[str, ...]]]:
@@ -95,16 +155,24 @@ class SharedHrMaxTests(unittest.TestCase):
             target.unlink(missing_ok=True)
             cls.applied_before, _ = db.migrate(cls.conn, directory=older)
 
-        # 2. The Phase 7 oracle's fixture, plus the resting heart rates it omits.
-        cls.data = generate(seed=7, first=FIRST_DAY, last=FIRST_DAY + timedelta(days=120))
-        load(cls.conn, cls.data)
-        days = (cls.data["sleep"][-1]["date"] - cls.data["sleep"][0]["date"]).days + 1
-        with cls.conn.cursor() as cur:
-            cur.executemany(
-                "insert into wellness_daily (date, resting_hr_bpm, source_file)"
-                " values (%s, 50, 'fitness-migration') on conflict (date) do nothing",
-                [(cls.data["sleep"][0]["date"] + timedelta(days=index),) for index in range(days)],
-            )
+        # 2. A fixture that actually publishes estimates. The Phase 7 *oracle* fixture
+        #    cannot: its samples carry no distance and no altitude, so every window fails
+        #    009's "a grade needs altitude everywhere" gate and the whole table comes out
+        #    with vo2max_est NULL -- which would have made this whole comparison compare
+        #    nothing but skipped rows. These are the four things it lacked, and the first
+        #    CI run of this test found that out the hard way:
+        #      * >= fitness_hr_max_min_runs (20) runs carrying a max heart rate,
+        #      * resting heart rates in the 7 days before each run (rest_days >= 3),
+        #      * steady windows with distance AND altitude on every sample,
+        #      * an intensity inside fitness_hrr_min..max -- see HR_MAX above.
+        cls.first = date(2026, 1, 5)
+        for index in range(22):
+            add_run(cls.conn, 7000 + index, cls.first + timedelta(days=index))
+        # Two runs with a window each, so the comparison has estimated rows to compare.
+        cls.estimated_ids = (7000, 7001)
+        for activity_id, offset in ((7000, 0), (7001, 1)):
+            add_resting_week(cls.conn, cls.first + timedelta(days=offset))
+            add_window(cls.conn, activity_id)
         cls.conn.commit()
         cls.conn.execute("refresh materialized view fitness_estimate")
         cls.conn.commit()
@@ -132,11 +200,27 @@ class SharedHrMaxTests(unittest.TestCase):
     # -- the numbers did not move -----------------------------------------
 
     def test_the_fixture_publishes_estimates_so_the_comparison_means_something(self):
-        self.assertGreater(len(self.after["fitness_estimate"][1]), 0)
         published = self.conn.execute(
             "select count(*) from fitness_estimate where vo2max_est is not null"
         ).fetchone()[0]
-        self.assertGreater(published, 0, "no estimate was produced, so the gate is untested")
+        self.assertEqual(
+            published, len(self.estimated_ids),
+            "the seeded runs with a valid window are the ones that must be estimated",
+        )
+        self.assertIsNotNone(
+            self.conn.execute(
+                "select distinct hr_max_bpm from fitness_estimate where vo2max_est is not null"
+            ).fetchone()[0]
+        )
+
+    def test_the_snapshot_covers_the_estimated_rows(self):
+        """A row-for-row comparison over a table of NULLs proves nothing; this is the
+        assertion that keeps the one above from becoming that again."""
+        names, rows = self.before["fitness_estimate"]
+        column = names.index("vo2max_est")
+        estimated = [row for row in rows if row[column] != "None"]
+        self.assertEqual(len(estimated), len(self.estimated_ids))
+        self.assertEqual(len(rows), len(self.after["fitness_estimate"][1]))
 
     def test_fitness_estimate_is_identical_row_for_row(self):
         self.assertEqual(self.after["fitness_estimate"], self.before["fitness_estimate"])
