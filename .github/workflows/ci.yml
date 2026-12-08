@@ -91,6 +91,9 @@ jobs:
         run: python .github/run_tests.py
 
       - name: promtool, on the rules
+        # Run even when the suite failed: a red test run must not hide a rules problem,
+        # and the two failures are read from different places.
+        if: success() || failure()
         run: |
           set -euo pipefail
           # The version that actually loads these rules: .244 runs promtool 3.16.0
