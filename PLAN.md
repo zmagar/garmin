@@ -1,6 +1,6 @@
 # Garmin Runs & Sleep — Build Plan for Coding Agents
 
-**Owner:** Alex · **Host:** `.227` (Debian VM, Docker) · **Status:** v11, 2026-12-06 — Phases 0–9 built and verified live; heart-rate zones match the watch, perceived effort stored per run
+**Owner:** Alex · **Host:** `.227` (Debian VM, Docker) · **Status:** v12, 2026-12-08 — Phases 0–10 built and verified live; CI runs the full suite against Postgres 16 on every push
 
 ## Goal
 
@@ -449,7 +449,7 @@ dashboard and the watch now agree within seconds per zone (16.1 vs 15:56 in Z2, 
 9:41 in Z4 on that run). Feel 50 is "normal", the watch's word. If Garmin re-detects the
 threshold and moves its zones, the five `hr_zone_N_pct` rows are updated to match.
 
-## Phase 10 — CI on every push, then the deferred cleanups — Part A verified 2026-12-05
+## Phase 10 — CI on every push, then the deferred cleanups — verified 2026-12-08
 
 > Design: `docs/PHASE10_PLAN.md`. Batches to run: `docs/PHASE10_VERIFY.md`.
 
@@ -471,6 +471,17 @@ exists instead of two. The migration must leave every published number identical
 checked two ways — the Phase 7 oracle unchanged, and a live test that snapshots every column
 of `fitness_estimate` and `fitness_trend` before and after `016` is applied to a database
 seeded with the oracle's own fixture.
+
+**Result (2026-12-08).** CI: 986 tests against Postgres 16, exactly the two by-design skips,
+promtool 3.16.0 checksum-verified; a deliberately broken zone assertion on a throwaway branch
+turned the run red on that test, so green means the database tests really ran. The snapshot
+test earned its keep on its first real run: its fixture first published no estimate at all
+(no altitude on the samples, then one steady window where five are required), and once it did,
+the type comparison showed `016` had turned `fitness_estimate.hr_max_bpm` from
+`double precision` into `numeric`; one cast restored it. On `.227`, before and after `016`:
+232 estimates, mean 46.46; trend 1,268 days, 881 published, mean 46.33; HR_max 181 with 0
+disagreeing rows; every column name and type identical. Prometheus on `.244` is now pinned to
+`prom/prometheus:v3.16.0` (it was `latest`), the version CI tests the rules with.
 
 ## Decisions
 
@@ -674,6 +685,11 @@ seeded with the oracle's own fixture.
   backfill stopped at the scheduler's 5-request cap. Sen's CI was also corrected to
   Kendall's variance with the tie term (`2n+5`, not `2n+1`; ranks over the pairs
   that exist).
+- 2026-12-08 — **A migration that must change nothing is tested on values *and* types.**
+  `016` kept every number but changed a column's type; only the per-column type comparison
+  (`pg_attribute` + `format_type`) made that one clear failure instead of a puzzling row diff.
+  Such tests also assert they compared something (a non-zero estimate count), because the
+  first fixture compared nothing and would have passed any migration.
 
 ## Open questions for me
 
