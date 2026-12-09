@@ -189,7 +189,7 @@ class RefusedTests(unittest.TestCase):
 
 
 class RepoFileTests(unittest.TestCase):
-    """The five files this parser exists for."""
+    """The config files this parser exists for."""
 
     FILES = (
         "grafana/provisioning/datasources/garmin.yml",
@@ -197,6 +197,10 @@ class RepoFileTests(unittest.TestCase):
         "monitoring/alertmanager.yml",
         "monitoring/prometheus.yml.example",
         "ha/garmin_alerts.yaml",
+        # Phase 10: the CI workflow itself is YAML the runner has to parse, so it is
+        # parsed here too -- a stray tab or a bad indent fails a test instead of a push.
+        ".github/workflows/ci.yml",
+        ".github/dependabot.yml",
     )
 
     def test_every_repo_config_file_parses(self):

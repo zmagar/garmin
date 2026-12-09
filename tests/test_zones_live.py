@@ -25,21 +25,9 @@ from tests.livedb import LiveDatabaseCase, connect_as
 
 LA = ZoneInfo("America/Los_Angeles")
 
-#: `009_fitness.sql`'s derivation, copied verbatim so the drift test compares the
-#: function with the matview's own SQL rather than with a paraphrase of it.
-DERIVATION = """
-select coalesce(
-           nullif(analysis_cfg('fitness_hr_max_bpm'), 0),
-           case when h.runs_with_max_hr >= analysis_cfg('fitness_hr_max_min_runs')
-                then h.hr_max_bpm end
-       ) as hr_max_bpm
-  from (
-      select (array_agg(max_hr_bpm order by max_hr_bpm desc))[2] as hr_max_bpm,
-             count(*)                                            as runs_with_max_hr
-        from runs
-       where max_hr_bpm is not null
-  ) h
-"""
+# Phase 10: the embedded copy of 009's `hr_max_history` CTE is gone. 016 put
+# `fitness_estimate` itself on `analysis_hr_max()` / `analysis_hr_max_ok()`, so there is
+# one derivation in the database and nothing left to compare against a paraphrase.
 
 
 class ZonesCase(LiveDatabaseCase):
@@ -326,6 +314,33 @@ class DerivationDriftTests(ZonesCase):
         for index, max_hr in enumerate(max_hrs):
             self.add_run(1000 + index, self.evening() + timedelta(days=index), max_hr_bpm=max_hr)
 
+    def add_steady_minutes(self, activity_id, *, minutes=7, start_s=300, speed=3.0,
+                           hr=150.0, step_s=5):
+        """``minutes`` of continuous steady running, with distance and altitude.
+
+        ``add_samples`` writes speed only, enough for the zone arithmetic but not for a
+        fitness estimate: 009 needs a distance and an altitude on **every** sample (a
+        grade is a slope of one over the other), and `fitness_min_windows` is **5**, so a
+        single window publishes nothing. Seven minutes from the 300 s warm-up is seven
+        valid 60-second windows; the full gate table is in
+        tests/test_fitness_migration_live.py's ``add_steady_minutes``.
+        """
+        rows = []
+        distance, altitude = 0.0, 100.0
+        for index in range(minutes * 60 // step_s + 1):
+            rows.append((activity_id, start_s + index * step_s, round(hr), speed,
+                         distance, altitude, "test"))
+            distance += speed * step_s
+            altitude += 0.25
+        with self.conn.cursor() as cur:
+            with cur.copy(
+                "copy run_samples (activity_id, t_s, hr_bpm, speed_m_per_s, distance_m, "
+                "altitude_m, source_file) from stdin"
+            ) as copy:
+                for row in rows:
+                    copy.write_row(row)
+        self.conn.commit()
+
     def add_resting_hr(self, days):
         """Resting HR from 10 days before the first run to after the last, so
         fitness_estimate's first gate ('no resting heart rate') passes and the HR_max
@@ -340,44 +355,41 @@ class DerivationDriftTests(ZonesCase):
         self.conn.commit()                           # refresh_views reads on its own connection
 
     def verdict(self):
-        """``(analysis_hr_max(), analysis_hr_max_ok(), the CTE's value)``."""
+        """``(analysis_hr_max(), analysis_hr_max_ok())``."""
         return (
             self.scalar("select analysis_hr_max()"),
             self.scalar("select analysis_hr_max_ok()"),
-            self.scalar(DERIVATION),
         )
 
     def test_normal_history_takes_the_second_highest(self):
         self.add_history([150 + index % 40 for index in range(25)] + [191, 189])
-        value, ok, derived = self.verdict()
+        value, ok = self.verdict()
         self.assertEqual(value, 189.0)               # not the 191 spike
-        self.assertEqual(value, derived)
         self.assertIs(ok, True)
 
     def test_the_override_wins(self):
         self.add_history([150 + index % 40 for index in range(25)] + [191, 189])
         self.set_config(fitness_hr_max_bpm=185)
-        value, ok, derived = self.verdict()
-        self.assertEqual((value, derived), (185.0, 185.0))
+        value, ok = self.verdict()
+        self.assertEqual(value, 185.0)
         self.assertIs(ok, True)
 
     def test_fewer_runs_than_the_minimum_gives_no_value(self):
         self.add_history([191, 189, 187])
-        value, ok, derived = self.verdict()
+        value, ok = self.verdict()
         self.assertIsNone(value)
-        self.assertIsNone(derived)
         self.assertIs(ok, False)
 
     def test_an_implausibly_low_history_fails_the_gate_but_still_derives(self):
         self.add_history([120] * 25)
-        value, ok, derived = self.verdict()
-        self.assertEqual((value, derived), (120.0, 120.0))
+        value, ok = self.verdict()
+        self.assertEqual(value, 120.0)
         self.assertIs(ok, False)                     # below fitness_hr_max_min_bpm = 150
 
     def test_an_implausibly_high_history_fails_the_gate_but_still_derives(self):
         self.add_history([240] * 25)
-        value, ok, derived = self.verdict()
-        self.assertEqual((value, derived), (240.0, 240.0))
+        value, ok = self.verdict()
+        self.assertEqual(value, 240.0)
         self.assertIs(ok, False)                     # above fitness_hr_max_max_bpm = 210
 
     def test_the_verdict_matches_the_matviews_skipped_reasons(self):
@@ -390,6 +402,43 @@ class DerivationDriftTests(ZonesCase):
             "select distinct skipped_reason from fitness_estimate")}
         self.assertEqual(reasons, {"implausible max HR"})
         self.assertIs(self.scalar("select analysis_hr_max_ok()"), False)
+
+    def test_the_published_hr_max_is_the_functions_value(self):
+        """016 made this true by construction; the assertion is what would catch a later
+        migration quietly reintroducing a private copy.
+
+        Only rows with an estimate are compared: ``fitness_estimate.hr_max_bpm`` is the
+        max over the run's *valid windows*, so a run with no valid window carries NULL
+        there even though ``analysis_hr_max()`` is not NULL -- NULL is "distinct from"
+        everything, and comparing it would count the unestimated rows as disagreements.
+        One steady window is seeded so the comparison is over something, and the count of
+        such rows is asserted, so the test cannot pass on an empty set.
+        """
+        self.add_history([150 + index % 40 for index in range(25)] + [191, 189])
+        self.add_resting_hr(27)
+        # run 1000 is one of the history runs; give it seven windows the gates accept.
+        self.add_steady_minutes(1000)
+        self.refresh()
+
+        estimated = self.scalar(
+            "select count(*) from fitness_estimate where vo2max_est is not null"
+        )
+        self.assertGreater(estimated, 0, "no estimate was published, so this proves nothing")
+        self.assertEqual(
+            self.scalar(
+                "select count(*) from fitness_estimate"
+                " where vo2max_est is not null"
+                "   and hr_max_bpm is distinct from analysis_hr_max()"
+            ),
+            0,
+        )
+        self.assertEqual(
+            self.scalar(
+                "select distinct hr_max_bpm from fitness_estimate"
+                " where vo2max_est is not null"
+            ),
+            189.0,
+        )
 
     def test_a_plausible_history_passes_the_matviews_hr_gates_too(self):
         """The other side of the same verdict: with a usable HR_max the matview gets

@@ -391,6 +391,7 @@
       "fieldConfig": {
         "defaults": {
           "unit": "m",
+          "decimals": 1,
           "min": 0,
           "color": {
             "mode": "fixed",

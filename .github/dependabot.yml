@@ -1,0 +1,10 @@
+# Only the Actions themselves. The Python dependencies stay hand-pinned in
+# requirements.txt: a version change is a decision reviewed in a phase, and nothing in
+# this repo should upgrade it quietly.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
